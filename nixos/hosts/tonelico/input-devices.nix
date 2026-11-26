@@ -11,5 +11,6 @@
     # unstable receiver reconnects, those nodes can corrupt keyboard state.
     SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="373b", ATTRS{idProduct}=="1107", ENV{ID_INPUT_MOUSE}!="1", ENV{LIBINPUT_IGNORE_DEVICE}="1"
     KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="36b0", ATTRS{idProduct}=="3009", MODE="0660", GROUP="users", TAG+="uaccess"
+    KERNEL=="ntsync", MODE="0666"
   '';
 }

@@ -40,6 +40,46 @@ let
       };
     }
   ) { };
+
+  atkInfo = config.boot.kernelPackages.callPackage (
+    { lib, stdenv, fetchFromGitHub, kernel, kernelModuleMakeFlags }:
+    stdenv.mkDerivation {
+      pname = "atk-info";
+      version = "0.1.0-x1se";
+
+      src = fetchFromGitHub {
+        owner = "surfaceflinger";
+        repo = "atk-info";
+        rev = "60d230672cc0db3b4d0b026f8b41e3f2b0dfb7b6";
+        hash = "sha256-04SpzhHD+yey/gnpxsvIgdaXi9Np0QwBJj7U4o3Dw/o=";
+      };
+
+      patches = [ ./atk-info-x1se.patch ];
+
+      hardeningDisable = [ "pic" ];
+      nativeBuildInputs = kernel.moduleBuildDependencies;
+      makeFlags = kernelModuleMakeFlags ++ [
+        "KDIR=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build"
+        "INSTALL_MOD_PATH=${placeholder "out"}"
+        "INSTALL_MOD_DIR=extra"
+        "INSTALL_MOD_STRIP=1"
+        "DEPMOD=true"
+      ];
+      installTargets = [ "modules_install" ];
+      installFlags = [
+        "-C"
+        "${kernel.dev}/lib/modules/${kernel.modDirVersion}/build"
+        "M=$(PWD)"
+      ];
+
+      meta = {
+        description = "Linux HID driver for ATK/Compx wireless mouse batteries via UPower";
+        homepage = "https://github.com/surfaceflinger/atk-info";
+        license = lib.licenses.gpl2Plus;
+        platforms = lib.platforms.linux;
+      };
+    }
+  ) { };
 in
 
 {
@@ -48,9 +88,10 @@ in
   # Hardware-adaptive kernel modules and low-latency driver options.
   # Device-specific units below check sysfs/DMI/CPU vendor before running, so
   # this host profile works on any future laptop or desktop without manual edits.
-  boot.extraModulePackages = [ acerWmiBattery ];
+  boot.extraModulePackages = [ acerWmiBattery atkInfo ];
   boot.extraModprobeConfig = ''
     options acer-wmi-battery enable_health_mode=1
+    options atk_info poll_interval_ms=30000
     options snd_hda_intel power_save=0 power_save_controller=N
     options iwlwifi power_save=0
     options iwlmvm power_scheme=1
@@ -91,6 +132,31 @@ in
           exit 1
         fi
         printf 'Acer 80%% battery charge limit verified: health_mode=1\n'
+      '';
+    };
+  };
+
+  systemd.services.atk-info = {
+    description = "Load ATK/Compx wireless mouse battery HID driver (2.4GHz / wired via UPower)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-modules-load.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = pkgs.writeShellScript "load-atk-info" ''
+        set -eu
+        if [ -d "/run/current-system/kernel-modules/lib/modules/$(uname -r)" ]; then
+          ${pkgs.kmod}/bin/modprobe --dirname /run/current-system/kernel-modules atk_info poll_interval_ms=30000
+        else
+          ${pkgs.kmod}/bin/modprobe --dirname /run/booted-system/kernel-modules atk_info poll_interval_ms=30000
+        fi
+        # Rebind any already-attached 2.4GHz / wired 0x373b HID interfaces from hid-generic to atk-info.
+        for dev in /sys/bus/hid/drivers/hid-generic/0003:0000373B:*; do
+          [ -e "$dev" ] || continue
+          name="$(basename "$dev")"
+          printf '%s' "$name" > /sys/bus/hid/drivers/hid-generic/unbind 2>/dev/null || true
+          printf '%s' "$name" > /sys/bus/hid/drivers/atk-info/bind 2>/dev/null || true
+        done
       '';
     };
   };

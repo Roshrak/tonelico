@@ -16,6 +16,32 @@
         unset THEME_SESSION_LEASE_HELD
       '';
 
+      kittyReloadProfile = pkgs.writeShellScriptBin "kitty-reload-profile" ''
+        set -uo pipefail
+        profile="''${1:-}"
+        case "$profile" in
+          niri|umbriel|sway|mango|hyprland|kde) ;;
+          *)
+            echo "Usage: kitty-reload-profile <niri|umbriel|sway|mango|hyprland|kde>" >&2
+            exit 2
+            ;;
+        esac
+        uid_me="$(${pkgs.coreutils}/bin/id -u)"
+        target="KITTY_CONFIG_DIRECTORY=$HOME/.config/kitty/profiles/$profile"
+        for p in /proc/[0-9]*; do
+          [ -r "$p/comm" ] && [ -r "$p/environ" ] || continue
+          [ "$(${pkgs.coreutils}/bin/stat -c %u -- "$p" 2>/dev/null || true)" = "$uid_me" ] || continue
+          comm="$(${pkgs.coreutils}/bin/cat "$p/comm" 2>/dev/null || true)"
+          case "$comm" in
+            kitty|.kitty-wrapped) ;;
+            *) continue ;;
+          esac
+          if ${pkgs.gnugrep}/bin/grep -Fzxq -- "$target" "$p/environ" 2>/dev/null; then
+            kill -USR1 "''${p#/proc/}" 2>/dev/null || true
+          fi
+        done
+      '';
+
       noctaliaProfile = pkgs.writeShellScriptBin "noctalia-profile" ''
         set -euo pipefail
         profile="''${1:-''${THEME_PROFILE:-}}"
@@ -263,13 +289,17 @@
             mkdir -p "$STATE_ROOT/$PROFILE/generated/gtk3" \
                      "$STATE_ROOT/$PROFILE/generated/gtk4" \
                      "$STATE_ROOT/$PROFILE/generated/qt" \
+                     "$STATE_ROOT/$PROFILE/generated/luciole" \
                      "$CONFIG_ROOT/$PROFILE/gtk-3.0" \
                      "$CONFIG_ROOT/$PROFILE/gtk-4.0" \
+                     "$CONFIG_ROOT/$PROFILE/luciole" \
                      "$HOME/.config/kitty/profiles/$PROFILE" \
                      "$HOME/.config/gtk-3.0" \
                      "$HOME/.config/gtk-4.0" \
+                     "$HOME/.config/luciole" \
                      "$HOME/.config/qt5ct/colors" \
-                     "$HOME/.config/qt6ct/colors"
+                     "$HOME/.config/qt6ct/colors" \
+                     "$HOME/.local/share/dbus-1/services"
 
             atomic_copy() {
               local from="$1" to="$2" tmpdir tmp
@@ -282,24 +312,17 @@
             }
 
             # 1. Kitty configuration
-            cat > "$HOME/.config/kitty/profiles/$PROFILE/kitty.conf" << 'KEOF'
-        include /home/aesc/.config/kitty/common.conf
-        include theme.conf
-        KEOF
+            printf '%s\n' \
+              "include $HOME/.config/kitty/common.conf" \
+              'include theme.conf' \
+              > "$HOME/.config/kitty/profiles/$PROFILE/kitty.conf"
 
-            # Ensure canonical ~/.config/kitty/kitty.conf is a stable fallback
-            if [ ! -f "$HOME/.config/kitty/kitty.conf" ] || grep -q "THEME_PROFILE" "$HOME/.config/kitty/kitty.conf"; then
-              cat > "$HOME/.config/kitty/kitty.conf" << 'KEOF'
-        include /home/aesc/.config/kitty/common.conf
-        include /home/aesc/.config/kitty/themes/default.conf
-        KEOF
-            fi
-
-            mkdir -p "$HOME/.config/kitty/themes"
-            if [ ! -f "$HOME/.config/kitty/themes/default.conf" ]; then
-              if [ -f "$HOME/.config/kitty/profiles/niri/theme.conf" ]; then
-                cp -a "$HOME/.config/kitty/profiles/niri/theme.conf" "$HOME/.config/kitty/themes/default.conf"
-              fi
+            # Ensure canonical ~/.config/kitty/kitty.conf is a theme-neutral fallback
+            # without clobbering a Home Manager-managed symlink.
+            if [ ! -L "$HOME/.config/kitty/kitty.conf" ] && { [ ! -f "$HOME/.config/kitty/kitty.conf" ] || grep -q "THEME_PROFILE" "$HOME/.config/kitty/kitty.conf"; }; then
+              printf '%s\n' \
+                "include $HOME/.config/kitty/common.conf" \
+                > "$HOME/.config/kitty/kitty.conf"
             fi
 
             # 2. GTK Setup
@@ -370,13 +393,33 @@
                 atomic_copy "$CONFIG_ROOT/$PROFILE/qt6ct/colors/noctalia.conf" "$HOME/.config/qt6ct/colors/noctalia.conf"
               fi
 
+              if [ -f "$STATE_ROOT/$PROFILE/generated/luciole/colors.toml" ]; then
+                atomic_copy "$STATE_ROOT/$PROFILE/generated/luciole/colors.toml" "$HOME/.config/luciole/colors.toml"
+              elif [ -f "$CONFIG_ROOT/$PROFILE/luciole/colors.toml" ]; then
+                atomic_copy "$CONFIG_ROOT/$PROFILE/luciole/colors.toml" "$HOME/.config/luciole/colors.toml"
+              fi
+
+              # Set Luciole as the default file manager (inode/directory + D-Bus FileManager1) for all WMs
+              if [ -f "$HOME/.config/mimeapps.list" ]; then
+                if grep -q "^inode/directory=" "$HOME/.config/mimeapps.list"; then
+                  ${pkgs.gnused}/bin/sed -i "s|^inode/directory=.*|inode/directory=dev.noctalia.luciole.desktop|" "$HOME/.config/mimeapps.list"
+                else
+                  printf 'inode/directory=dev.noctalia.luciole.desktop\n' >> "$HOME/.config/mimeapps.list"
+                fi
+              fi
+              printf '%s\n' \
+                '[D-BUS Service]' \
+                'Name=org.freedesktop.FileManager1' \
+                'Exec=/run/current-system/sw/bin/luciole --file-manager-service' \
+                > "$HOME/.local/share/dbus-1/services/org.freedesktop.FileManager1.service"
+
               if [ ! -f "$HOME/.config/qt6ct/qt6ct.conf" ] || [ ! -s "$HOME/.config/qt6ct/qt6ct.conf" ]; then
-                cat > "$HOME/.config/qt6ct/qt6ct.conf" << 'QTEOF'
-        [Appearance]
-        color_scheme_path=/home/aesc/.config/qt6ct/colors/noctalia.conf
-        custom_palette=true
-        style=Fusion
-        QTEOF
+                printf '%s\n' \
+                  '[Appearance]' \
+                  "color_scheme_path=$HOME/.config/qt6ct/colors/noctalia.conf" \
+                  'custom_palette=true' \
+                  'style=Fusion' \
+                  > "$HOME/.config/qt6ct/qt6ct.conf"
               fi
 
               case "$PROFILE" in
@@ -412,7 +455,6 @@
 
               systemctl --user set-environment \
                 THEME_PROFILE="$PROFILE" \
-                KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/$PROFILE" \
                 NOCTALIA_STATE_HOME="$STATE_ROOT/$PROFILE" \
                 NOCTALIA_CONFIG_HOME="$CONFIG_ROOT/$PROFILE/config-home" \
                 QT_QPA_PLATFORMTHEME="qt6ct" 2>/dev/null || true
@@ -420,7 +462,6 @@
               if command -v dbus-update-activation-environment >/dev/null 2>&1; then
                 dbus-update-activation-environment --systemd \
                   THEME_PROFILE="$PROFILE" \
-                  KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/$PROFILE" \
                   NOCTALIA_STATE_HOME="$STATE_ROOT/$PROFILE" \
                   NOCTALIA_CONFIG_HOME="$CONFIG_ROOT/$PROFILE/config-home" \
                   QT_QPA_PLATFORMTHEME="qt6ct" 2>/dev/null || true
@@ -430,9 +471,22 @@
               printf "/* KDE session: Noctalia CSS inactive */\n" > "$HOME/.config/gtk-3.0/theme-active.css"
               printf "/* KDE session: Noctalia CSS inactive */\n" > "$HOME/.config/gtk-4.0/theme-active.css"
 
+              # Restore KDE default Dolphin for inode/directory + D-Bus FileManager1 in Plasma
+              if [ -f "$HOME/.config/mimeapps.list" ]; then
+                if grep -q "^inode/directory=" "$HOME/.config/mimeapps.list"; then
+                  ${pkgs.gnused}/bin/sed -i "s|^inode/directory=.*|inode/directory=org.kde.dolphin.desktop|" "$HOME/.config/mimeapps.list"
+                else
+                  printf 'inode/directory=org.kde.dolphin.desktop\n' >> "$HOME/.config/mimeapps.list"
+                fi
+              fi
+              printf '%s\n' \
+                '[D-BUS Service]' \
+                'Name=org.freedesktop.FileManager1' \
+                'Exec=/run/current-system/sw/bin/dolphin --daemon' \
+                > "$HOME/.local/share/dbus-1/services/org.freedesktop.FileManager1.service"
+
               systemctl --user set-environment \
-                THEME_PROFILE="kde" \
-                KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/kde" 2>/dev/null || true
+                THEME_PROFILE="kde" 2>/dev/null || true
 
               systemctl --user unset-environment \
                 NOCTALIA_STATE_HOME \
@@ -441,12 +495,18 @@
 
               if command -v dbus-update-activation-environment >/dev/null 2>&1; then
                 dbus-update-activation-environment --systemd \
-                  THEME_PROFILE="kde" \
-                  KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/kde" 2>/dev/null || true
+                  THEME_PROFILE="kde" 2>/dev/null || true
               fi
             fi
 
-            pkill -SIGUSR1 -u "$UID_ME" -x kitty 2>/dev/null || true
+            # Never keep KITTY_CONFIG_DIRECTORY in shared systemd/D-Bus env:
+            # clear D-Bus first, then unset in systemd so it cannot linger across sessions.
+            if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+              dbus-update-activation-environment KITTY_CONFIG_DIRECTORY= 2>/dev/null || true
+            fi
+            systemctl --user unset-environment KITTY_CONFIG_DIRECTORY 2>/dev/null || true
+
+            /run/current-system/sw/bin/kitty-reload-profile "$PROFILE" 2>/dev/null || true
             echo "Theme profile activated: $PROFILE"
       '';
 
@@ -566,7 +626,10 @@
         export THEME_PROFILE="niri"
         export NOCTALIA_CONFIG_HOME="$HOME/.config/theme-profiles/niri/config-home"
         export NOCTALIA_STATE_HOME="$HOME/.local/state/theme-profiles/niri"
-        export KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/niri"
+        # Do not export KITTY_CONFIG_DIRECTORY here: niri-session bulk-imports
+        # env into systemd/D-Bus. Niri's config.kdl sets it for compositor
+        # children and the kitty wrapper resolves it for launcher/portal spawns.
+        unset KITTY_CONFIG_DIRECTORY
         export QT_QPA_PLATFORMTHEME="qt6ct"
 
         /run/current-system/sw/bin/theme-profile-activate niri >/dev/null 2>&1 || true
@@ -637,7 +700,10 @@
         export THEME_PROFILE="umbriel"
         export NOCTALIA_CONFIG_HOME="$HOME/.config/theme-profiles/umbriel/config-home"
         export NOCTALIA_STATE_HOME="$HOME/.local/state/theme-profiles/umbriel"
-        export KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/umbriel"
+        # Do not export KITTY_CONFIG_DIRECTORY here: start-umbriel bulk-imports
+        # env into systemd/D-Bus. Umbriel's config.toml sets it for compositor
+        # children and the kitty wrapper resolves it for launcher/portal spawns.
+        unset KITTY_CONFIG_DIRECTORY
         export QT_QPA_PLATFORMTHEME="qt6ct"
 
         /run/current-system/sw/bin/theme-profile-activate umbriel >/dev/null 2>&1 || true
@@ -725,11 +791,11 @@
         /run/current-system/sw/bin/swaymsg -s "$SWAYSOCK" -t get_version >/dev/null
         /run/current-system/sw/bin/systemctl --user import-environment \
           WAYLAND_DISPLAY DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP \
-          XDG_SESSION_TYPE XDG_SESSION_CLASS XDG_SESSION_ID KITTY_CONFIG_DIRECTORY \
+          XDG_SESSION_TYPE XDG_SESSION_CLASS XDG_SESSION_ID \
           THEME_PROFILE NOCTALIA_STATE_HOME NOCTALIA_CONFIG_HOME QT_QPA_PLATFORMTHEME
         /run/current-system/sw/bin/dbus-update-activation-environment --systemd \
           WAYLAND_DISPLAY DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP \
-          XDG_SESSION_TYPE XDG_SESSION_CLASS XDG_SESSION_ID KITTY_CONFIG_DIRECTORY \
+          XDG_SESSION_TYPE XDG_SESSION_CLASS XDG_SESSION_ID \
           THEME_PROFILE NOCTALIA_STATE_HOME NOCTALIA_CONFIG_HOME QT_QPA_PLATFORMTHEME
         /run/current-system/sw/bin/systemctl --user restart xdg-desktop-portal-wlr.service xdg-desktop-portal.service
       '';
@@ -815,7 +881,10 @@
         # Clean up leftover compositors from previous sessions
         /run/current-system/sw/bin/systemctl --user stop niri.service 2>/dev/null || true
         export THEME_PROFILE="kde"
-        export KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/kde"
+        # Do not export KITTY_CONFIG_DIRECTORY here: startplasma-wayland syncs
+        # its process environment into systemd/D-Bus. The kitty wrapper resolves
+        # kde from THEME_PROFILE / XDG_CURRENT_DESKTOP / KDE_FULL_SESSION.
+        unset KITTY_CONFIG_DIRECTORY
 
         /run/current-system/sw/bin/theme-profile-activate kde >/dev/null 2>&1 || true
         /run/current-system/sw/bin/systemctl --user start geoclue-agent.service 2>/dev/null || true
@@ -844,6 +913,7 @@
       environment.systemPackages = with pkgs; [
         kdePackages.qt6ct
         libsForQt5.qt5ct
+        kittyReloadProfile
         noctaliaProfile
         themeSessionAdmit
         themeProfileActivate

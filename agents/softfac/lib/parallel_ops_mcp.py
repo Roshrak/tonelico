@@ -232,10 +232,12 @@ class ParallelOpsMcpServer:
                             agm_key = line.split("=", 1)[1].strip().strip('"').strip("'")
 
                 tiers = [
-                    ("1_primary_aistudio_argon_high", "http://134.185.85.64:2048/v1/models", aistudio_key, "gemini-4-argon-high"),
-                    ("2_fallback_antigravity_argon_high", "http://134.185.85.64:8045/v1/models", agm_key, "gemini-4-argon-high"),
-                    ("3_fallback_aistudio_flash38_high", "http://134.185.85.64:2048/v1/models", aistudio_key, "gemini-3.8-flash-high"),
-                    ("4_fallback_antigravity_flash38_high", "http://134.185.85.64:8045/v1/models", agm_key, "gemini-3.8-flash-high"),
+                    ("1_primary_aistudio_hydrogen_high", "http://127.0.0.1:2048/v1/models", aistudio_key, "gemini-4-hydrogen-high"),
+                    ("2_fallback_antigravity_hydrogen_high", "http://127.0.0.1:8045/v1/models", agm_key, "gemini-4-hydrogen-high"),
+                    ("3_fallback_aistudio_neon_high", "http://127.0.0.1:2048/v1/models", aistudio_key, "gemini-4-neon-high"),
+                    ("4_fallback_antigravity_neon_high", "http://127.0.0.1:8045/v1/models", agm_key, "gemini-4-neon-high"),
+                    ("5_fallback_aistudio_flash38_high", "http://127.0.0.1:2048/v1/models", aistudio_key, "gemini-3.8-flash-high"),
+                    ("6_fallback_antigravity_flash38_high", "http://127.0.0.1:8045/v1/models", agm_key, "gemini-3.8-flash-high"),
                 ]
                 tier_status = []
                 for label, url, key, target_model in tiers:
@@ -249,8 +251,8 @@ class ParallelOpsMcpServer:
                         tier_status.append({"tier": label, "model": target_model, "available": False, "status": f"error: {exc}"})
 
                 return _ok({
-                    "default_primary": "aistudio2api/gemini-4-argon-high",
-                    "primary_retry_policy": {"retries": 5, "wait_seconds_per_retry": 180},
+                    "default_primary": "aistudio2api/gemini-4-hydrogen-high",
+                    "primary_retry_policy": {"retries": 1, "wait_seconds_per_retry": 120},
                     "cascade_order": tier_status,
                 })
 

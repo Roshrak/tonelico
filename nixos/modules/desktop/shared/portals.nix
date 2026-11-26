@@ -1,13 +1,14 @@
 { inputs, ... }:
 {
   nixos.portals =
-    { lib, pkgs, ... }:
+    { config, lib, pkgs, ... }:
 
     {
       # Upstream session modules each add their own portal backend, so the same
       # packages were listed several times (gtk x4, wlr x2). D-Bus then reported
       # every duplicate service file on each boot. Each backend is listed once.
       xdg.portal.extraPortals = lib.mkForce [
+        config.programs.luciole.package
         pkgs.xdg-desktop-portal-gtk
         pkgs.xdg-desktop-portal-wlr
         pkgs.xdg-desktop-portal-gnome
@@ -23,7 +24,7 @@
       # [preferred] sections into /etc.
       xdg.portal.config = {
         mango = {
-          "org.freedesktop.impl.portal.FileChooser" = lib.mkForce "kde";
+          "org.freedesktop.impl.portal.FileChooser" = lib.mkForce [ "luciole" "gtk" ];
           default = [ "gtk" ];
           "org.freedesktop.impl.portal.ScreenCast" = "wlr";
           "org.freedesktop.impl.portal.Screenshot" = "wlr";
@@ -35,7 +36,7 @@
           # general UI backend and choose GNOME specifically for capture.
           default = lib.mkForce [ "gtk" ];
           "org.freedesktop.impl.portal.Access" = "gtk";
-          "org.freedesktop.impl.portal.FileChooser" = lib.mkForce "kde";
+          "org.freedesktop.impl.portal.FileChooser" = lib.mkForce [ "luciole" "gtk" ];
           "org.freedesktop.impl.portal.Notification" = "gtk";
           "org.freedesktop.impl.portal.ScreenCast" = "gnome";
           "org.freedesktop.impl.portal.Screenshot" = "gnome";
@@ -47,7 +48,7 @@
             "umbriel"
             "gtk"
           ];
-          "org.freedesktop.impl.portal.FileChooser" = lib.mkForce "kde";
+          "org.freedesktop.impl.portal.FileChooser" = lib.mkForce [ "luciole" "gtk" ];
           "org.freedesktop.impl.portal.InputCapture" = "umbriel";
           "org.freedesktop.impl.portal.ScreenCast" = "umbriel";
           "org.freedesktop.impl.portal.Screenshot" = "umbriel";
@@ -55,14 +56,14 @@
         };
 
         sway = {
-          "org.freedesktop.impl.portal.FileChooser" = lib.mkForce "kde";
+          "org.freedesktop.impl.portal.FileChooser" = lib.mkForce [ "luciole" "gtk" ];
           # Keep the upstream Sway GTK + wlroots routing and add the shared
           # Secret Service portal explicitly.
           "org.freedesktop.impl.portal.Secret" = "gnome-keyring";
         };
 
         hyprland = {
-          "org.freedesktop.impl.portal.FileChooser" = lib.mkForce "kde";
+          "org.freedesktop.impl.portal.FileChooser" = lib.mkForce [ "luciole" "gtk" ];
           default = [ "gtk" ];
           "org.freedesktop.impl.portal.GlobalShortcuts" = "hyprland";
           "org.freedesktop.impl.portal.ScreenCast" = "hyprland";

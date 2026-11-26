@@ -10,7 +10,7 @@
       programs.sway = {
         enable = true;
         wrapperFeatures.gtk = true;
-        xwayland.enable = false;
+        xwayland.enable = true;
         extraPackages = [ ];
       };
 

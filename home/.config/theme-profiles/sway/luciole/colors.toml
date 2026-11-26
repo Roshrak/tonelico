@@ -1,0 +1,30 @@
+[colors]
+primary = "#b8bb26"
+on_primary = "#282828"
+
+secondary = "#b8bb26"
+on_secondary = "#282828"
+
+tertiary = "#b8bb26"
+on_tertiary = "#282828"
+
+error = "#fb4934"
+on_error = "#282828"
+
+surface = "#282828"
+on_surface = "#fbf1c7"
+
+surface_variant = "#3c3836"
+on_surface_variant = "#b4b8c2"
+
+surface_container_low = "#3c3836"
+surface_container = "#3c3836"
+surface_container_high = "#2d2d2d"
+surface_container_highest = "#363636"
+
+outline = "#454954"
+outline_variant = "#30333b"
+
+shadow = "#000000"
+hover = "#b8bb26"
+on_hover = "#282828"

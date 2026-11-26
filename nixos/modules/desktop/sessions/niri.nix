@@ -29,6 +29,7 @@
       environment.systemPackages = with pkgs; [
         adw-gtk3 # GTK identity of the niri session
         xdg-desktop-portal-gnome # screencast portal for niri sessions
+        xwayland-satellite # X11 bridge spawned automatically by niri
       ];
 
       # The session-catalog module curates Niri's greeter entry alongside the

@@ -25,7 +25,7 @@
             renice = 10;
             ioprio = 0;
             inhibit_screensaver = 1;
-            defaultgov = "powersave";
+            defaultgov = "performance";
             desiredgov = "performance";
             igpu_desiredgov = "performance";
             softrealtime = "auto";
@@ -39,6 +39,25 @@
 
       systemd.tmpfiles.rules = [
         "w /sys/class/drm/card1/gt_min_freq_mhz - - - - 800"
+        "w /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost - - - - 1"
+        "w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu1/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu2/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu3/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu4/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu5/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu6/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu7/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu8/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu9/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu10/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu11/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu12/cpufreq/scaling_governor - - - - performance"
+        "w /sys/devices/system/cpu/cpu13/cpufreq/scaling_governor - - - - performance"
+        "w /sys/block/nvme0n1/queue/read_ahead_kb - - - - 2048"
+        "w /sys/block/nvme0n1/queue/rq_affinity - - - - 2"
+        "w /sys/block/nvme0n1/queue/add_random - - - - 0"
+        "w /sys/block/nvme0n1/queue/nomerges - - - - 0"
         "w /sys/module/snd_hda_intel/parameters/power_save - - - - 0"
         "w /sys/module/snd_hda_intel/parameters/power_save_controller - - - - N"
         "w /sys/kernel/mm/transparent_hugepage/shmem_enabled - - - - advise"
@@ -46,6 +65,7 @@
       ];
 
       boot.kernel.sysctl = {
+        "vm.max_map_count" = 2147483642;
         "vm.page-cluster" = 0;
         "vm.swappiness" = 15;
         "vm.vfs_cache_pressure" = 50;

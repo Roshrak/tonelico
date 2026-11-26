@@ -31,7 +31,8 @@
       environment.etc."kanshi/niri.conf".source = mkKanshiConfig "niri";
       environment.etc."kanshi/umbriel.conf".source = mkKanshiConfig "umbriel";
       environment.etc."kanshi/sway.conf".source = mkKanshiConfig "sway";
-      environment.etc."kanshi/hyprland.conf".source = mkKanshiConfig "hyprland";
+      # Hyprland owns its portrait-aware monitor layout natively in hyprland.lua
+      # (single source of truth), so it does not use a kanshi profile.
     }
   ;
 }

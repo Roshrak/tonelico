@@ -1,0 +1,55 @@
+--- a/atk_info.c
++++ b/atk_info.c
+@@ -52,6 +52,19 @@
+ /* Same 0x08 command set, taken from noosxe/atk-tool (untested here). */
+ #define USB_DEVICE_ID_ATK_A9_PLUS 0x1115
+ #define USB_DEVICE_ID_ATK_NEARLINK_DONGLE 0x10c9
++#define USB_DEVICE_ID_ATK_X1_SE_NEARLINK 0x1107
++#define USB_DEVICE_ID_ATK_X1_S_NEARLINK 0x1106
++#define USB_DEVICE_ID_ATK_X1_PRO 0x1016
++#define USB_DEVICE_ID_ATK_X1_PRO_MAX 0x1017
++#define USB_DEVICE_ID_ATK_X1_ULTRA 0x102f
++#define USB_DEVICE_ID_ATK_X1_ULTIMATE 0x103d
++#define USB_DEVICE_ID_ATK_X1_EXTREME 0x10e9
++#define USB_DEVICE_ID_ATK_X1_LITE 0x113e
++#define USB_DEVICE_ID_ATK_X1E 0x113f
++#define USB_DEVICE_ID_ATK_1K_DONGLE 0x101a
++#define USB_DEVICE_ID_ATK_8K_DONGLE 0x101b
++#define USB_DEVICE_ID_ATK_8K_DONGLE_LIGHT 0x1031
++#define USB_DEVICE_ID_MAD_8K_DONGLE 0x1040
+ 
+ #define ATK_REPORT_ID 0x08
+ #define ATK_CMD_QUERY_BATTERY 0x04
+@@ -510,6 +523,32 @@
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX,
+ 			 USB_DEVICE_ID_ATK_NEARLINK_DONGLE),
+ 	  .driver_data = (kernel_ulong_t)"ATK Nearlink Mouse Dongle" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_X1_SE_NEARLINK),
++	  .driver_data = (kernel_ulong_t)"ATK X1 SE Nearlink" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_X1_S_NEARLINK),
++	  .driver_data = (kernel_ulong_t)"ATK X1 S Nearlink" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_X1_PRO),
++	  .driver_data = (kernel_ulong_t)"ATK X1 Pro" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_X1_PRO_MAX),
++	  .driver_data = (kernel_ulong_t)"ATK X1 Pro Max" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_X1_ULTRA),
++	  .driver_data = (kernel_ulong_t)"ATK X1 Ultra" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_X1_ULTIMATE),
++	  .driver_data = (kernel_ulong_t)"ATK X1 Ultimate" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_X1_EXTREME),
++	  .driver_data = (kernel_ulong_t)"ATK X1 Extreme" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_X1_LITE),
++	  .driver_data = (kernel_ulong_t)"ATK X1 Lite" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_X1E),
++	  .driver_data = (kernel_ulong_t)"ATK X1E" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_1K_DONGLE),
++	  .driver_data = (kernel_ulong_t)"ATK 1K Dongle" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_8K_DONGLE),
++	  .driver_data = (kernel_ulong_t)"ATK 8K Dongle" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_ATK_8K_DONGLE_LIGHT),
++	  .driver_data = (kernel_ulong_t)"ATK 8K Dongle Light" },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_COMPX, USB_DEVICE_ID_MAD_8K_DONGLE),
++	  .driver_data = (kernel_ulong_t)"MAD 8K Dongle" },
+ 	{}
+ };
+ 

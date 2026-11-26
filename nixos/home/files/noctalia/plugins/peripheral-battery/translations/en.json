@@ -1,0 +1,48 @@
+{
+  "bar": {
+    "none": "No wireless peripherals"
+  },
+  "connection": {
+    "bluetooth": "Bluetooth",
+    "receiver": "2.4GHz / Wired",
+    "wireless": "Wireless"
+  },
+  "errors": {
+    "helper": "wireless-battery / upower poll failed"
+  },
+  "notify": {
+    "critical_body": "{name} is down to {level}%. Charge it now.",
+    "critical_title": "{name}: battery almost empty",
+    "low_body": "{name} has {level}% left.",
+    "low_title": "{name}: battery low"
+  },
+  "panel": {
+    "charging": "charging",
+    "full": "full",
+    "none": "No wireless peripherals currently reporting battery via UPower.",
+    "receivers_title": "USB Receivers",
+    "title": "Wireless Peripherals"
+  },
+  "settings": {
+    "critical_threshold": {
+      "description": "Below this level a second, urgent notification is sent.",
+      "label": "Critical threshold (%)"
+    },
+    "low_threshold": {
+      "description": "At this level the device notifies you and the bar text turns red.",
+      "label": "Notify at (%)"
+    },
+    "notify": {
+      "description": "Send low and critical battery notifications once per discharge.",
+      "label": "Notifications"
+    },
+    "poll_interval": {
+      "description": "How often UPower and USB receivers are checked.",
+      "label": "Poll interval (seconds)"
+    },
+    "show_when_empty": {
+      "description": "Keep an icon visible in the bar even when no wireless devices are connected.",
+      "label": "Show when no peripherals connected"
+    }
+  }
+}

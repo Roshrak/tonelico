@@ -228,6 +228,10 @@ window-rule {
     draw-border-with-background false
 }
 
+animations {
+    slowdown 0.35
+}
+
 
 
 // ============================================================
@@ -299,7 +303,7 @@ binds {
     }
 
     Mod+E {
-        spawn "nautilus";
+        spawn "luciole";
     }
 
     Mod+Z {
@@ -372,6 +376,10 @@ binds {
 
     // Floating / tiled.
     Mod+Shift+F {
+        toggle-window-floating;
+    }
+
+    Mod+Shift+Space {
         toggle-window-floating;
     }
 

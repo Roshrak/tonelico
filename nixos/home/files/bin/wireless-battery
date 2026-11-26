@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Unified wireless peripheral battery & receiver status for Linux (UPower + 2.4GHz HID)."""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+PERIPHERAL_KINDS = {
+    "mouse",
+    "keyboard",
+    "gaming-input",
+    "headphones",
+    "headset",
+    "phone",
+    "tablet",
+    "media-player",
+}
+
+KNOWN_24G_DONGLES = {
+    ("36b0", "3002"): {
+        "name": "WOBKEY WAVE 75 (2.4GHz Dongle)",
+        "kind": "keyboard",
+        "supports_host_battery": False,
+        "hint": "2.4GHz receiver does not expose battery to Linux/Windows; press Fn+Space on keyboard or switch to Bluetooth.",
+    },
+    ("36b0", "3009"): {
+        "name": "WOBKEY WAVE 75 (USB Wired)",
+        "kind": "keyboard",
+        "supports_host_battery": False,
+        "hint": "Connected over USB cable (charging/wired).",
+    },
+}
+
+ATK_VENDOR = "373b"
+ATK_MODEL_MAP = {
+    "1107": "ATK X1 SE Nearlink",
+    "1106": "ATK X1 S Nearlink",
+    "10c9": "ATK Nearlink Mouse Dongle",
+    "1278": "ATK A9 Mini+ (2.4GHz)",
+    "128e": "ATK A9 Mini+ (Wired)",
+    "1115": "ATK A9 Plus",
+    "1016": "ATK X1 Pro",
+    "1017": "ATK X1 Pro Max",
+    "102f": "ATK X1 Ultra",
+    "103d": "ATK X1 Ultimate",
+    "10e9": "ATK X1 Extreme",
+    "113e": "ATK X1 Lite",
+    "113f": "ATK X1E",
+    "101a": "ATK 1K Dongle",
+    "101b": "ATK 8K Dongle",
+    "1031": "ATK 8K Dongle Light",
+    "1040": "MAD 8K Dongle",
+}
+
+
+def run_cmd(cmd: list[str]) -> str:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        return res.stdout if res.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def parse_upower() -> list[dict]:
+    out = run_cmd(["upower", "--dump"])
+    if not out:
+        return []
+
+    devices: list[dict] = []
+    for block in re.split(r"\n\s*\n", out.strip()):
+        lines = block.splitlines()
+        if not lines:
+            continue
+        m_path = re.match(r"^\s*Device:\s*(\S+)", lines[0])
+        if not m_path:
+            continue
+        path = m_path.group(1)
+        # Skip system batteries, AC line power, and UPower DisplayDevice
+        if "/DisplayDevice" in path or "/battery_BAT" in path or "/line_power_" in path:
+            continue
+
+        props: dict[str, str] = {}
+        raw_kind = ""
+        for line in lines[1:]:
+            kv = re.match(r"^\s*([A-Za-z0-9\- ]+?):\s*(.*?)\s*$", line)
+            if kv:
+                props[kv.group(1).strip()] = kv.group(2).strip()
+            else:
+                stripped = line.strip()
+                if stripped in PERIPHERAL_KINDS:
+                    raw_kind = stripped
+
+        native_path = props.get("native-path", "")
+        is_atk = "atk-battery" in native_path or "atk-battery" in path
+        is_hid_psy = any(
+            tok in native_path
+            for tok in ("atk-battery", "hid-", "hidpp_battery", "keychron", "kysona")
+        )
+
+        if raw_kind not in PERIPHERAL_KINDS and not is_hid_psy:
+            continue
+
+        present = props.get("present", "yes").lower() != "no"
+        pct_match = re.search(r"([0-9]+(?:\.[0-9]+)?)", props.get("percentage", ""))
+        level = int(round(float(pct_match.group(1)))) if pct_match else None
+        if level is None and not is_atk:
+            continue
+
+        volt_match = re.search(r"([0-9]+(?:\.[0-9]+)?)", props.get("voltage", ""))
+        voltage_v = round(float(volt_match.group(1)), 2) if volt_match else None
+
+        # Classify device kind (override ghost-keyboard UPower quirk for ATK mice)
+        if is_atk or raw_kind == "mouse":
+            kind = "mouse"
+        elif raw_kind == "keyboard":
+            kind = "keyboard"
+        elif raw_kind in ("headphones", "headset"):
+            kind = "headphones"
+        elif raw_kind == "gaming-input":
+            kind = "gamepad"
+        else:
+            kind = "peripheral"
+
+        # Classify transport: Bluetooth vs 2.4GHz/Wired
+        is_bt = "_dev_" in path or bool(re.search(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}", native_path))
+        connection = "bluetooth" if is_bt else ("receiver" if is_hid_psy else "wireless")
+
+        state = props.get("state", "").lower()
+        model = props.get("model", "").strip()
+        vendor = props.get("vendor", "").strip()
+        if not model:
+            model = f"{vendor} {kind}".strip() if vendor else kind.title()
+
+        devices.append(
+            {
+                "id": path,
+                "name": model,
+                "vendor": vendor,
+                "kind": kind,
+                "connection": connection,
+                "level": level,
+                "charging": state == "charging",
+                "full": state == "fully-charged",
+                "state": state or "unknown",
+                "voltage_v": voltage_v,
+                "present": present,
+                "native_path": native_path,
+            }
+        )
+    return devices
+
+
+def scan_usb_receivers(active_upower: list[dict]) -> list[dict]:
+    active_native = " ".join(d.get("native_path", "") + " " + d.get("name", "") for d in active_upower).lower()
+    receivers: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    for dev_dir in sorted(glob.glob("/sys/bus/usb/devices/*")):
+        vid_file = os.path.join(dev_dir, "idVendor")
+        pid_file = os.path.join(dev_dir, "idProduct")
+        if not (os.path.isfile(vid_file) and os.path.isfile(pid_file)):
+            continue
+        try:
+            vid = open(vid_file).read().strip().lower()
+            pid = open(pid_file).read().strip().lower()
+        except OSError:
+            continue
+        if (vid, pid) in seen:
+            continue
+        seen.add((vid, pid))
+
+        prod = ""
+        prod_file = os.path.join(dev_dir, "product")
+        if os.path.isfile(prod_file):
+            try:
+                prod = open(prod_file).read().strip()
+            except OSError:
+                pass
+
+        if (vid, pid) in KNOWN_24G_DONGLES:
+            info = KNOWN_24G_DONGLES[(vid, pid)]
+            receivers.append(
+                {
+                    "vid": vid,
+                    "pid": pid,
+                    "name": info["name"],
+                    "kind": info["kind"],
+                    "supports_host_battery": info["supports_host_battery"],
+                    "tracked_in_upower": False,
+                    "hint": info["hint"],
+                }
+            )
+        elif vid == ATK_VENDOR:
+            model_name = ATK_MODEL_MAP.get(pid, prod or f"ATK Device ({vid}:{pid})")
+            tracked = "atk-battery" in active_native or model_name.lower() in active_native
+            receivers.append(
+                {
+                    "vid": vid,
+                    "pid": pid,
+                    "name": model_name,
+                    "kind": "mouse",
+                    "supports_host_battery": True,
+                    "tracked_in_upower": tracked,
+                    "hint": "Active in UPower via atk_info"
+                    if tracked
+                    else "Waiting for mouse wake-up or atk_info driver",
+                }
+            )
+    return receivers
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Show wireless keyboard/mouse battery status (Bluetooth + 2.4GHz)")
+    parser.add_argument("--json", action="store_true", help="Output JSON")
+    args = parser.parse_args()
+
+    devices = parse_upower()
+    receivers = scan_usb_receivers(devices)
+    payload = {"devices": devices, "receivers": receivers}
+
+    if args.json:
+        print(json.dumps(payload))
+        return 0
+
+    print("Wireless Peripherals (UPower: Bluetooth + 2.4GHz):")
+    if not devices:
+        print("  (none reporting battery right now)")
+    else:
+        for d in devices:
+            link = "Bluetooth" if d["connection"] == "bluetooth" else "2.4GHz / Wired"
+            pct = f"{d['level']}%" if d["level"] is not None else "--"
+            extra = []
+            if d["charging"]:
+                extra.append("charging")
+            elif d["full"]:
+                extra.append("full")
+            if d["voltage_v"] is not None:
+                extra.append(f"{d['voltage_v']:.2f}V")
+            suffix = f" ({', '.join(extra)})" if extra else ""
+            print(f"  - [{d['kind']}] {d['name']} [{link}]: {pct}{suffix}")
+
+    untracked = [r for r in receivers if not r["tracked_in_upower"]]
+    if untracked:
+        print("\nConnected USB Receivers / Wired Devices:")
+        for r in untracked:
+            print(f"  - [{r['kind']}] {r['name']} ({r['vid']}:{r['pid']}): {r['hint']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

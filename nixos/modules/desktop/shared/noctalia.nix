@@ -2,11 +2,26 @@
 {
   nixos.noctalia =
     { pkgs, ... }:
+    let
+      luciolePkgs = inputs.luciole.inputs.nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
+      luciolePkg = luciolePkgs.callPackage "${inputs.luciole}/nix/package.nix" {
+        librsvg = luciolePkgs.librsvg // {
+          override = _: luciolePkgs.librsvg;
+        };
+      };
+    in
     {
       imports = [
         inputs.noctalia.nixosModules.default
         inputs.noctalia-greeter.nixosModules.default
+        inputs.luciole.nixosModules.default
       ];
+
+      # Luciole file manager + D-Bus FileManager1 & XDG FileChooser portal for all Noctalia WMs.
+      programs.luciole = {
+        enable = true;
+        package = luciolePkg;
+      };
 
       # Mango compositor and a graphical login screen.
       services.displayManager.sddm.enable = false;

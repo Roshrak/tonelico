@@ -1,8 +1,12 @@
 -- Tonelico: plain Hyprland, using the existing Niri/Noctalia workflow.
 -- Hyprland 0.55 loads hyprland.lua by default; the old .conf is historical.
 
-hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 1 })
-hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "auto-left", scale = 1 })
+-- Single source of truth for Hyprland monitor layout (kanshi is not used for
+-- Hyprland so wlr-output-management never conflicts with these rules).
+-- Landscape layout (no overlap): HDMI-A-1 (1920x1080, transform = 0) on the
+-- left at 0,60; eDP-1 (1920x1200, transform = 0) on the right at 1920,0.
+hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "0x60", scale = 1, transform = 0 })
+hl.monitor({ output = "eDP-1", mode = "preferred", position = "1920x0", scale = 1, transform = 0 })
 hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
 
 hl.env("XCURSOR_THEME", "Bibata-Modern-Ice")
@@ -29,7 +33,7 @@ hl.config({
         scroll_event_delay = 10,
     },
     general = {
-        gaps_in = 2,
+        gaps_in = 1, -- per-window (2 px total between windows, matching Mango)
         gaps_out = 2,
         border_size = 1,
         col = {
@@ -47,6 +51,7 @@ hl.config({
         blur = { enabled = false },
     },
     animations = { enabled = true },
+    render = { direct_scanout = 2 },
     dwindle = { preserve_split = true },
     misc = { disable_hyprland_logo = true, force_default_wallpaper = 0 },
 })
@@ -133,7 +138,7 @@ bind("SUPER + Return", "kitty")
 bind("SUPER + Space", "noctalia msg panel-toggle launcher")
 bind("SUPER + S", "noctalia msg panel-toggle control-center")
 bind("SUPER + Comma", "noctalia msg settings-toggle")
-bind("SUPER + E", "nautilus")
+bind("SUPER + E", "luciole")
 bind("SUPER + Z", "librewolf")
 bind("SUPER + Escape", "noctalia msg session lock")
 bind("SUPER + SHIFT + E", "noctalia msg panel-toggle session")
@@ -172,10 +177,11 @@ hl.bind("SUPER + Up", hl.dsp.focus({ direction = "up" }))
 hl.bind("SUPER + Down", hl.dsp.focus({ direction = "down" }))
 
 for i = 1, 9 do
-    hl.workspace_rule({ workspace = tostring(i), persistent = true })
+    hl.workspace_rule({ workspace = tostring(i), monitor = "eDP-1", persistent = true, default = (i == 1) or nil })
     hl.bind("SUPER + " .. i, hl.dsp.focus({ workspace = i }))
     hl.bind("SUPER + SHIFT + " .. i, hl.dsp.window.move({ workspace = i }))
 end
+hl.workspace_rule({ workspace = "10", monitor = "HDMI-A-1", default = true })
 hl.bind("SUPER + CTRL + Left", hl.dsp.focus({ workspace = "e-1" }))
 hl.bind("SUPER + CTRL + Right", hl.dsp.focus({ workspace = "e+1" }))
 hl.bind("SUPER + mouse_up", hl.dsp.focus({ workspace = "e+1" }))

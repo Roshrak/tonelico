@@ -25,6 +25,28 @@
         };
         Install.WantedBy = [ "default.target" ];
       };
+      systemd.user.services.claude-telegram-bridge = {
+        Unit = {
+          Description = "Claude Code Telegram Bridge - Remote Control via Dedicated Telegram Bot";
+          After = [ "network-online.target" ];
+          Wants = [ "network-online.target" ];
+        };
+        Service = {
+          Type = "simple";
+          ExecStart = "${pkgs.python3}/bin/python3 -u ${home}/.local/bin/claude-telegram-bridge";
+          WorkingDirectory = home;
+          EnvironmentFile = "${home}/.claude/telegram-bridge/.env";
+          Environment = [
+            "PATH=${path}"
+            "HOME=${home}"
+            "XDG_RUNTIME_DIR=%t"
+            "CLAUDE_TELEGRAM_BRIDGE_TIMEOUT=1800"
+          ];
+          Restart = "always";
+          RestartSec = 3;
+        };
+        Install.WantedBy = [ "default.target" ];
+      };
       systemd.user.services.mc-chat-responder = {
         Unit = {
           Description = "Minecraft Auto Chat Responder (Controlled strictly via Telegram / Hermes CLI)";
@@ -39,9 +61,13 @@
         };
       };
       # The gateway's base unit belongs to the installed Hermes runtime. Preserve
-      # it without restarting it; Home Manager owns the NixOS ExecReload adapter.
+      # it without restarting it; Home Manager pins ExecStart to the patched
+      # ~/.local/bin/hermes launcher and owns the NixOS ExecReload adapter so
+      # hermes-gateway always loads the rebuilt cron/failover-patched scheduler.
       xdg.configFile."systemd/user/hermes-gateway.service.d/10-home-manager.conf".text = ''
         [Service]
+        ExecStart=
+        ExecStart=${home}/.local/bin/hermes gateway run
         ExecReload=
         ExecReload=${pkgs.util-linux}/bin/kill -USR1 $MAINPID
       '';

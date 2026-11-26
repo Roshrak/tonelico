@@ -1,3 +1,31 @@
 #!/usr/bin/env bash
-# Disabled: local aistudio2api.service is shut off (using remote http://134.185.85.64:2048)
-exit 0
+set -euo pipefail
+
+export PATH="/run/current-system/sw/bin:/usr/bin:/bin:${PATH:-}"
+
+if ! systemctl --user is-active --quiet aistudio2api.service; then
+  systemctl --user start aistudio2api.service
+  exit 0
+fi
+
+ADMIN_USER="admin"
+ADMIN_PASS=""
+if [ -f /home/aesc/aistudio2api/.env ]; then
+  ADMIN_USER="$(grep -E '^ADMIN_USERNAME=' /home/aesc/aistudio2api/.env | head -n1 | cut -d= -f2- | tr -d '"' || echo admin)"
+  ADMIN_PASS="$(grep -E '^ADMIN_PASSWORD=' /home/aesc/aistudio2api/.env | head -n1 | cut -d= -f2- | tr -d '"' || true)"
+fi
+
+AUTH_ARGS=()
+if [ -n "$ADMIN_PASS" ]; then
+  AUTH_ARGS=(-u "${ADMIN_USER}:${ADMIN_PASS}")
+fi
+
+status_json="$(curl -fsS --max-time 5 "${AUTH_ARGS[@]}" http://127.0.0.1:2048/api/status 2>/dev/null || true)"
+if [ -z "$status_json" ]; then
+  exit 0
+fi
+
+if printf '%s' "$status_json" | grep -q '"state":"STOPPED"'; then
+  echo "aistudio2api generation service is STOPPED; triggering /api/control/start..."
+  curl -fsS --max-time 10 -X POST "${AUTH_ARGS[@]}" http://127.0.0.1:2048/api/control/start >/dev/null || true
+fi

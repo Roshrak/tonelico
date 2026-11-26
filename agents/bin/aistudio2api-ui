@@ -3,7 +3,11 @@ set -euo pipefail
 export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/etc/profiles/per-user/aesc/bin:/home/aesc/.nix-profile/bin:/home/aesc/.local/bin:${PATH:-}"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
 
-URL="http://134.185.85.64:2048/"
+URL="http://127.0.0.1:2048/"
 
-# Launch remote AIStudio2API dashboard in LibreWolf (local service stays off)
+if ! systemctl --user is-active --quiet aistudio2api.service; then
+  systemctl --user start aistudio2api.service >/dev/null 2>&1 || true
+  sleep 1
+fi
+
 nohup librewolf "$URL" >/dev/null 2>&1 &

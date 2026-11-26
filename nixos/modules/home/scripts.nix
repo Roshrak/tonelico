@@ -6,16 +6,21 @@
       home = config.home.homeDirectory;
       portable = path: lib.replaceStrings [ "/home/aesc" ] [ home ] (builtins.readFile path);
       discord = pkgs.discord.override { commandLineArgs = "--ozone-platform=wayland"; };
-      hermes = inputs.hermes-agent.packages.${pkgs.stdenv.hostPlatform.system}.messaging;
       scripts = [
         "apply-theme-profile" "save-theme-profile" "sync-active-theme"
         "clean-stray-sessions" "hypr-active-window-screenshot"
         "hypr-noctalia-notification-owner" "hypr-session-ready"
         "mango-animation" "noctalia-greeter-sync-smart" "obs-fix-recording-paths"
         "mc_chat_responder.py" "cfuk_hermes_brain.py" "mc_chat_responder_alt" "mc_responder_ctl"
+        "wireless-battery" "claude-telegram-bridge"
       ];
     in
     {
+      xdg.dataFile."noctalia/plugins/peripheral-battery" = {
+        source = ../../home/files/noctalia/plugins/peripheral-battery;
+        recursive = true;
+        force = true;
+      };
       home.file = lib.listToAttrs (map (name: {
         name = ".local/bin/${name}";
         value = { text = portable (../../home/files/bin + "/${name}"); executable = true; force = true; };
@@ -86,14 +91,6 @@
               exec "${home}/.local/share/nix-roots/zalo/bin/zalo" "$@"
             fi
             exec ${pkgs.zalo}/bin/zalo "$@"
-          '';
-        };
-        ".local/bin/hermes" = {
-          executable = true;
-          force = true;
-          text = ''
-            #!${pkgs.runtimeShell}
-            exec ${hermes}/bin/hermes "$@"
           '';
         };
       };

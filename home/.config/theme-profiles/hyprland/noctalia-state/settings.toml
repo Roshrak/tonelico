@@ -7,7 +7,7 @@ capsule_border = "primary"
 capsule_thickness = 0.63999998942017555
 color = "tertiary"
 concave_edge_corners = false
-end = [ "media", "tray", "notifications", "clipboard", "network", "bluetooth", "battery", "session" ]
+end = [ "media", "tray", "notifications", "clipboard", "network", "bluetooth", "local/peripheral-battery:peripheral-battery", "battery", "session" ]
 icon_color = "secondary"
 margin_ends = 0
 panel_overlap = 0
@@ -202,3 +202,9 @@ vpn_status = "both"
 [widget.workspaces]
 empty_color = "tertiary"
 style = "minimal"
+
+[plugins]
+enabled = [ "local/peripheral-battery" ]
+
+[battery]
+warning_threshold = 20

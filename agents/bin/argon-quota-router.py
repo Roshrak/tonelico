@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-Argon Quota Tracker & Dynamic Model Router for AIStudio2API (:2048) & Antigravity-Manager (:8045).
-Rules (Fully Automatic High-Setting Cascade):
-1. Default model is ALWAYS AIStudio Argon High (aistudio2api / gemini-4-argon-high).
-2. If AIStudio Argon runs out, Hermes retries connecting 5 times, waiting 3 minutes (180s) each time.
-3. If still unavailable after 5 retries (5 x 3m), automatically cascade in strict order:
-   - Fallback 1: Antigravity Manager/Tools Argon High (antigravity-manager / gemini-4-argon-high)
-   - Fallback 2: AIStudio Flash 3.8 High (aistudio2api / gemini-3.8-flash-high)
-   - Fallback 3: Antigravity Manager/Tools Flash 3.8 High (antigravity-manager / gemini-3.8-flash-high)
-4. Both AIStudio Argon and Antigravity Argon ALWAYS use the high setting (gemini-4-argon-high).
+Argon Quota Tracker & AIStudio2API Model Mapping Sync for AIStudio2API (:2048) & agy-gateway.
+Rules (Static Model Layout):
+1. Hermes primary default: AIStudio Neon XHigh (aistudio2api / gemini-4-neon-xhigh).
+2. Strict fallback order:
+   - Fallback 1: agy-gateway / gemini-4-neon-xhigh
+   - Fallback 2: aistudio2api / gemini-4-hydrogen-high
+   - Fallback 3: agy-gateway / gemini-4-hydrogen-xhigh
+   - Fallback 4: aistudio2api / gemini-3.8-flash-high
+   - Fallback 5: agy-gateway / gemini-3.8-flash-high
+3. AIStudio Neon supports native EXTRA_HIGH (xhigh) thinking; Hydrogen on AIStudio uses high
+   (medium for cron). Argon (gemini-4-argon-high) is strictly reserved for explicit manual requests.
 """
 
 import base64
@@ -21,8 +23,8 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-AISTUDIO_URL = "http://134.185.85.64:2048"
-ANTIGRAVITY_URL = "http://134.185.85.64:8045"
+AISTUDIO_URL = "http://127.0.0.1:2048"
+ANTIGRAVITY_URL = "https://agy.hh18.dpdns.org"
 REQUESTS_DB = "/home/aesc/aistudio2api/runtime/requests.db"
 AISTUDIO_ENV = "/home/aesc/aistudio2api/.env"
 HERMES_ENV = "/home/aesc/.hermes/.env"
@@ -147,10 +149,12 @@ def get_argon_quota_status() -> dict:
         "argon_target": "gemini-4-argon-high",
         "provider": "aistudio2api",
         "retry_policy": {
-            "primary_retries": 5,
-            "primary_retry_wait_seconds": 180,
+            "primary_retries": 1,
+            "primary_retry_wait_seconds": 120,
             "fallback_chain": [
-                {"provider": "antigravity-manager", "model": "gemini-4-argon-high"},
+                {"provider": "antigravity-manager", "model": "gemini-4-hydrogen-high"},
+                {"provider": "aistudio2api", "model": "gemini-4-neon-high"},
+                {"provider": "antigravity-manager", "model": "gemini-4-neon-high"},
                 {"provider": "aistudio2api", "model": "gemini-3.8-flash-high"},
                 {"provider": "antigravity-manager", "model": "gemini-3.8-flash-high"},
             ],
@@ -162,11 +166,27 @@ def get_argon_quota_status() -> dict:
 def build_aistudio_model_mapping(tier: str = "high") -> str:
     """
     Build MODEL_MAPPING for AIStudio2API:
-    - All Argon variants map to gemini-4-argon(high) (both use high setting).
+    - All Hydrogen variants default to gemini-4-hydrogen(high) (HIGH ONLY, no xhigh).
+    - All Neon variants default to gemini-4-neon(high) (HIGH ONLY, no xhigh).
+    - All Argon variants map to gemini-4-argon(high) (kept for explicit manual selection).
     - All 3.8 Flash variants map to gemini-3.8-flash(high).
     """
     argon_high_target = "gemini-4-argon(high)"
     mappings = [
+        "gemini-4-hydrogen:gemini-4-hydrogen(high)",
+        "gemini-4-hydrogen-high:gemini-4-hydrogen(high)",
+        "gemini-4-hydrogen-xhigh:gemini-4-hydrogen(high)",
+        "gemini-4-hydrogen-medium:gemini-4-hydrogen(medium)",
+        "gemini-4-hydrogen-low:gemini-4-hydrogen(low)",
+        "Gemini 4 Hydrogen (High):gemini-4-hydrogen(high)",
+        "Gemini 4 Hydrogen (XHigh):gemini-4-hydrogen(high)",
+        "gemini-4-neon:gemini-4-neon(xhigh)",
+        "gemini-4-neon-high:gemini-4-neon(high)",
+        "gemini-4-neon-xhigh:gemini-4-neon(xhigh)",
+        "gemini-4-neon-medium:gemini-4-neon(medium)",
+        "gemini-4-neon-low:gemini-4-neon(low)",
+        "Gemini 4 Neon (High):gemini-4-neon(high)",
+        "Gemini 4 Neon (XHigh):gemini-4-neon(xhigh)",
         f"gemini-4-argon:{argon_high_target}",
         f"gemini-4-argon-high:{argon_high_target}",
         f"gemini-4-argon-medium:{argon_high_target}",
@@ -214,61 +234,8 @@ def sync_aistudio_mapping(status: dict) -> bool:
     except Exception:
         pass
 
-    # Always keep Hermes config.yaml locked to:
-    # Primary: aistudio2api / gemini-4-argon-high
-    # Fallback 1: antigravity-manager / gemini-4-argon-high
-    # Fallback 2: aistudio2api / gemini-3.8-flash-high
-    # Fallback 3: antigravity-manager / gemini-3.8-flash-high
-    hermes_cfg = "/home/aesc/.hermes/config.yaml"
-    if os.path.exists(hermes_cfg):
-        try:
-            txt = open(hermes_cfg).read()
-            new_txt = re.sub(
-                r"provider:\s*(?:aistudio2api|antigravity-manager)",
-                "provider: aistudio2api",
-                txt,
-                count=1,
-            )
-            new_txt = re.sub(
-                r"default:\s*(?:gemini-4-argon[^\n]*|gemini-3\.8-flash[^\n]*)",
-                "default: gemini-4-argon-high",
-                new_txt,
-                count=1,
-            )
-            new_txt = re.sub(
-                r"(aistudio2api:\n(?:[ \t]+[^\n]+\n)*?[ \t]+default_model:\s*)(?:gemini-4-argon[^\n]*|gemini-3\.8-flash[^\n]*)",
-                r"\g<1>gemini-4-argon-high",
-                new_txt,
-                count=1,
-            )
-            new_txt = re.sub(
-                r"(antigravity-manager:\n(?:[ \t]+[^\n]+\n)*?[ \t]+default_model:\s*)(?:gemini-4-argon[^\n]*|gemini-3\.8-flash[^\n]*)",
-                r"\g<1>gemini-4-argon-high",
-                new_txt,
-                count=1,
-            )
-            new_txt = new_txt.replace("argon-low: aistudio2api/gemini-4-argon-low", "argon-low: aistudio2api/gemini-4-argon-high")
-            new_txt = new_txt.replace("reasoning_effort: low", "reasoning_effort: high")
-            desired_fb = (
-                "fallback_providers:\n"
-                "  - provider: antigravity-manager\n"
-                "    model: gemini-4-argon-high\n"
-                "  - provider: aistudio2api\n"
-                "    model: gemini-3.8-flash-high\n"
-                "  - provider: antigravity-manager\n"
-                "    model: gemini-3.8-flash-high\n"
-            )
-            new_txt = re.sub(
-                r"fallback_providers:\n(?:[ \t]*-[^\n]*\n(?:[ \t]+[^\n]*\n)*)+",
-                desired_fb,
-                new_txt,
-                count=1,
-            )
-            if new_txt != txt:
-                open(hermes_cfg, "w").write(new_txt)
-                changed = True
-        except Exception:
-            pass
+    # Hermes config.yaml is managed directly (do not rewrite from argon-quota-router).
+    # Keep sync_aistudio_mapping focused solely on AIStudio2API MODEL_MAPPING + state cache.
 
     if os.path.exists(AISTUDIO_ENV):
         try:

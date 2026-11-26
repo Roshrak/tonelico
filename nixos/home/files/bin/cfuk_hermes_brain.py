@@ -37,7 +37,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_ARCHIVE_DIR = Path("/home/aesc/cfuk_discord_archive")
+DEFAULT_ARCHIVE_DIR = Path("/home/aesc/CFUK/archive")
 DEFAULT_DB_PATH = DEFAULT_ARCHIVE_DIR / "cfuk_memory" / "cfuk_memory.db"
 DEFAULT_WARPS_JSON = DEFAULT_ARCHIVE_DIR / "cfuk_warps_database.json"
 DEFAULT_BLUEMAP_DIR = DEFAULT_ARCHIVE_DIR / "web_archive" / "bluemap"
@@ -484,8 +484,8 @@ class CfukMemoryIndex:
     ) -> list[dict[str, Any]]:
         if persona == "roshrak" and is_miracle_identity_probe(f"{source_msg_id} {channel_id}"):
             return []
-        before = max(0, min(int(before or 5), 20))
-        after = max(0, min(int(after or 5), 20))
+        before = max(0, min(5 if before is None or before == "" else int(before), 20))
+        after = max(0, min(5 if after is None or after == "" else int(after), 20))
         conn = self._connect()
         if conn is None:
             return []
@@ -856,12 +856,14 @@ class CfukHermesSession:
             return json.dumps({"count": len(hits), "results": hits}, ensure_ascii=False)
 
         def _h_cfuk_thread_context(args: dict[str, Any], **_: Any) -> str:
+            raw_before = args.get("before")
+            raw_after = args.get("after")
             rows = idx.thread_context(
                 source=str(args.get("source") or ""),
                 source_msg_id=str(args.get("source_msg_id") or ""),
                 channel_id=str(args.get("channel_id") or ""),
-                before=int(args.get("before") or 5),
-                after=int(args.get("after") or 5),
+                before=5 if raw_before is None or raw_before == "" else int(raw_before),
+                after=5 if raw_after is None or raw_after == "" else int(raw_after),
                 persona=persona,
             )
             return json.dumps({"count": len(rows), "messages": rows}, ensure_ascii=False)
@@ -975,8 +977,8 @@ class CfukHermesSession:
             cfg = load_config_readonly()
             model_cfg = cfg.get("model") or {}
             req_model = "gemini-4-hydrogen-low"
-            req_provider = "aistudio2api"
-            req_base_url = "http://127.0.0.1:2048/v1"
+            req_provider = "agy-gateway"
+            req_base_url = "https://agy.hh18.dpdns.org/v1"
             runtime = resolve_runtime_provider(
                 requested=req_provider,
                 explicit_api_key=model_cfg.get("api_key"),
@@ -984,7 +986,7 @@ class CfukHermesSession:
             )
             cfg_fb = get_fallback_chain(cfg) or []
             fb_chain: list[dict[str, Any]] = [
-                {"provider": "antigravity-manager", "model": "gemini-4-hydrogen-low"},
+                {"provider": "aistudio2api", "model": "gemini-4-hydrogen-low"},
             ]
             for entry in cfg_fb:
                 if isinstance(entry, dict) and entry not in fb_chain:

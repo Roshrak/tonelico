@@ -24,3 +24,10 @@
     border-radius: 0px !important;
   }
 }
+
+@-moz-document url("about:newtab"), url("about:home") {
+  .search-inner-wrapper,
+  .search-handoff-button {
+    display: none !important;
+  }
+}

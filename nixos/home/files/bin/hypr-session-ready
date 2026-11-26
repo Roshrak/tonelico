@@ -22,7 +22,7 @@ fi
 variables=(
     WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP
     XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE THEME_PROFILE
-    NOCTALIA_CONFIG_HOME NOCTALIA_STATE_HOME KITTY_CONFIG_DIRECTORY
+    NOCTALIA_CONFIG_HOME NOCTALIA_STATE_HOME
     QT_QPA_PLATFORMTHEME
 )
 
@@ -65,7 +65,8 @@ start_logged_background() {
 
 start_logged_background noctalia-hyprland /run/current-system/sw/bin/noctalia-profile hyprland
 start_logged_background hyprland-notification-owner bash /home/aesc/.local/bin/hypr-noctalia-notification-owner
-start_logged_background kanshi-hyprland /run/current-system/sw/bin/kanshi --config /etc/kanshi/hyprland.conf
+# Hyprland owns its portrait-aware monitor layout natively in hyprland.lua;
+# do not start kanshi here so wlr-output-management cannot conflict with it.
 if /run/current-system/sw/bin/fcitx5 -d; then
     log 'Fcitx5 startup command completed.'
 else

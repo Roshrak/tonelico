@@ -13,7 +13,7 @@ has its own (the file manager, the settings app). The key does not.
 | `Super+Space` | launcher | KRunner | Activities search | rofi launcher |
 | `Super+S` | control center | System Settings | quick settings | settings manager |
 | `Super+,` | settings | System Settings | GNOME Settings | settings manager |
-| `Super+E` | files | Dolphin | Nautilus | Thunar |
+| `Super+E` | files | Dolphin | Luciole | Luciole |
 | `Super+Z` | browser | LibreWolf | LibreWolf | LibreWolf |
 | `Super+V` | clipboard history | Klipper | clipboard-indicator | Clipman |
 | `Alt+Z` | toggle input method | fcitx5 | fcitx5 | fcitx5 |

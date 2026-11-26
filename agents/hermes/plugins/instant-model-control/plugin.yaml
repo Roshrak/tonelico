@@ -1,0 +1,5 @@
+name: instant-model-control
+version: 1.0.0
+description: "Immediate 2-minute timeout failover and instant on-command / mid-plan Neon & Hydrogen switching for Morgan."
+author: "Tonelico"
+hooks: []

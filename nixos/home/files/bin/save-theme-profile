@@ -84,6 +84,9 @@ fi
 if [ -f "$HOME/.config/qt6ct/colors/noctalia.conf" ]; then
     atomic_copy "$HOME/.config/qt6ct/colors/noctalia.conf" "$dest/qt6ct/colors/noctalia.conf"
 fi
+if [ "$profile" != "kde" ] && [ -f "$HOME/.config/luciole/colors.toml" ]; then
+    atomic_copy "$HOME/.config/luciole/colors.toml" "$dest/luciole/colors.toml"
+fi
 
 # 5. Save Compositor Colors
 case "$profile" in

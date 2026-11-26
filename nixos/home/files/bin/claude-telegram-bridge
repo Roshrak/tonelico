@@ -106,14 +106,18 @@ def log(msg: str) -> None:
     print(f"[{ts}] {msg}", flush=True)
 
 
+DEFAULT_CLAUDE_MODEL = "sonnet"
+DEFAULT_CLAUDE_EFFORT = "high"
+
+
 def load_state() -> dict:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     INBOX_DIR.mkdir(parents=True, exist_ok=True)
     default = {
         "session_id": None,
         "cwd": str(HOME),
-        "model": None,
-        "effort": None,
+        "model": DEFAULT_CLAUDE_MODEL,
+        "effort": DEFAULT_CLAUDE_EFFORT,
         "update_offset": 0,
         "chat_id": ALLOWED_USER_ID,
         "last_rate_limit": None,
@@ -417,8 +421,8 @@ def format_status() -> str:
     with STATE_LOCK:
         sid = STATE.get("session_id") or "(new on next message)"
         cwd = STATE.get("cwd") or str(HOME)
-        model = STATE.get("model") or "default (CLAUDE.md / Opus)"
-        effort = STATE.get("effort") or "default"
+        model = STATE.get("model") or f"{DEFAULT_CLAUDE_MODEL} (default)"
+        effort = STATE.get("effort") or f"{DEFAULT_CLAUDE_EFFORT} (default)"
         rl = STATE.get("last_rate_limit")
     with ACTIVE_LOCK:
         running = ACTIVE_PROC is not None and ACTIVE_PROC.poll() is None
@@ -525,31 +529,31 @@ def handle_command(chat_id: int, msg_id: int, text: str) -> bool:
     if cmd == "/model":
         if not arg:
             with STATE_LOCK:
-                m = STATE.get("model") or "default"
-            send_message(chat_id, f"Current model: `{m}`\nUsage: `/model default|opus|sonnet|haiku|<id>`", reply_to=msg_id)
+                m = STATE.get("model") or DEFAULT_CLAUDE_MODEL
+            send_message(chat_id, f"Current model: `{m}`\nUsage: `/model default|sonnet|opus|haiku|<id>`", reply_to=msg_id)
             return True
-        val = None if arg.lower() in {"default", "reset", "auto"} else arg
+        val = DEFAULT_CLAUDE_MODEL if arg.lower() in {"default", "reset", "auto"} else arg
         with STATE_LOCK:
             STATE["model"] = val
             save_state(STATE)
-        send_message(chat_id, f"🧠 Model set to `{val or 'default'}`", reply_to=msg_id)
+        send_message(chat_id, f"🧠 Model set to `{val}`", reply_to=msg_id)
         return True
 
     if cmd == "/effort":
         valid = {"default", "reset", "low", "medium", "high", "max"}
         if not arg:
             with STATE_LOCK:
-                ef = STATE.get("effort") or "default"
+                ef = STATE.get("effort") or DEFAULT_CLAUDE_EFFORT
             send_message(chat_id, f"Current effort: `{ef}`\nUsage: `/effort default|low|medium|high|max`", reply_to=msg_id)
             return True
         if arg.lower() not in valid:
             send_message(chat_id, "Valid efforts: `default`, `low`, `medium`, `high`, `max`", reply_to=msg_id)
             return True
-        val = None if arg.lower() in {"default", "reset"} else arg.lower()
+        val = DEFAULT_CLAUDE_EFFORT if arg.lower() in {"default", "reset"} else arg.lower()
         with STATE_LOCK:
             STATE["effort"] = val
             save_state(STATE)
-        send_message(chat_id, f"⚡ Effort set to `{val or 'default'}`", reply_to=msg_id)
+        send_message(chat_id, f"⚡ Effort set to `{val}`", reply_to=msg_id)
         return True
 
     if cmd == "/sessions":
@@ -631,11 +635,13 @@ def run_claude_turn(chat_id: int, msg_id: int, prompt: str) -> None:
     ]
     if session_id:
         cmd.extend(["--resume", session_id])
-    if model:
-        cmd.extend(["--model", model])
-    if effort:
-        cmd.extend(["--effort", effort])
-    cmd.append(prompt)
+    effective_model = model or DEFAULT_CLAUDE_MODEL
+    effective_effort = effort or DEFAULT_CLAUDE_EFFORT
+    if effective_model:
+        cmd.extend(["--model", effective_model])
+    if effective_effort:
+        cmd.extend(["--effort", effective_effort])
+    cmd.extend(["--", prompt])
 
     status_msg_id = send_message(chat_id, "⏳ Claude working…", reply_to=msg_id, use_html=False)
     stop_typing = threading.Event()
@@ -694,6 +700,42 @@ def run_claude_turn(chat_id: int, msg_id: int, prompt: str) -> None:
     timer.daemon = True
     timer.start()
 
+    stderr_lock = threading.Lock()
+    stderr_buf: list[str] = []
+    stderr_buf_len = 0
+    stderr_max_chars = 65536
+
+    def drain_stderr() -> None:
+        nonlocal stderr_buf, stderr_buf_len
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                with stderr_lock:
+                    stderr_buf.append(chunk)
+                    stderr_buf_len += len(chunk)
+                    if stderr_buf_len > stderr_max_chars:
+                        tail = "".join(stderr_buf)[-16384:]
+                        stderr_buf = [tail]
+                        stderr_buf_len = len(tail)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    stderr_text = ""
+    rc = 0
+
     try:
         assert proc.stdout is not None
         for raw_line in proc.stdout:
@@ -744,11 +786,18 @@ def run_claude_turn(chat_id: int, msg_id: int, prompt: str) -> None:
                     note += f" • `{last_tool}` ({tool_count} tool{'s' if tool_count != 1 else ''})"
                 edit_message(chat_id, status_msg_id, note)
 
-        stderr_text = proc.stderr.read().strip() if proc.stderr else ""
         rc = proc.wait()
+        stderr_thread.join(timeout=5.0)
+        with stderr_lock:
+            stderr_text = "".join(stderr_buf).strip()
     finally:
         timer.cancel()
         stop_typing.set()
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
         with ACTIVE_LOCK:
             was_cancelled = ACTIVE_CANCELLED
             ACTIVE_PROC = None

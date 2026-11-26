@@ -184,7 +184,7 @@
 
         vars=(XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID DESKTOP_SESSION
           THEME_PROFILE NOCTALIA_CONFIG_HOME NOCTALIA_STATE_HOME
-          KITTY_CONFIG_DIRECTORY QT_QPA_PLATFORMTHEME)
+          QT_QPA_PLATFORMTHEME)
         /run/current-system/sw/bin/systemctl --user import-environment "''${vars[@]}" 2>/dev/null || true
         /run/current-system/sw/bin/dbus-update-activation-environment --systemd "''${vars[@]}" 2>/dev/null || true
 

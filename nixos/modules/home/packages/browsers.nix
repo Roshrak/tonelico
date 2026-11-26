@@ -1,10 +1,134 @@
 { ... }:
 {
   homeManager.browsers =
-    { ... }:
+    { config, lib, pkgs, ... }:
+    let
+      userChromeCss = ../../../home/files/config/librewolf/userChrome.css;
+      userContentCss = ../../../home/files/config/librewolf/userContent.css;
+      fppOverrides = "+AllTargets,-CSSPrefersColorScheme,-JSDateTimeUTC,-FrameRate,-WindowDevicePixelRatio,-CanvasRandomization,-EfficientCanvasRandomization,-CanvasImageExtractionPrompt,-CanvasExtractionFromThirdPartiesIsBlocked,-CanvasExtractionBeforeUserInputIsBlocked,-WebGLRandomization,-WebGLRenderCapability";
+      fppGranularOverrides = builtins.toJSON [
+        {
+          firstPartyDomain = "crazy-fools.co.uk";
+          overrides = "-CanvasRandomization,-EfficientCanvasRandomization,-CanvasImageExtractionPrompt,-CanvasExtractionFromThirdPartiesIsBlocked,-CanvasExtractionBeforeUserInputIsBlocked,-WebGLRandomization,-WebGLRenderCapability,-WindowDevicePixelRatio";
+        }
+      ];
+      fastUserJs = pkgs.writeText "librewolf-fast-user.js" ''
+        user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+        user_pref("browser.startup.blankWindow", true);
+        user_pref("browser.startup.preXulSkeletonUI", false);
+        user_pref("browser.newtab.preload", true);
+        user_pref("dom.ipc.forkserver.enable", true);
+        user_pref("dom.ipc.processPrelaunch.enabled", true);
+        user_pref("gfx.webrender.all", true);
+        user_pref("gfx.webrender.program-binary-disk", true);
+        user_pref("gfx.webrender.precache-shaders", true);
+        user_pref("widget.use-xdg-desktop-portal.settings", 0);
+        user_pref("widget.use-xdg-desktop-portal.file-picker", 0);
+        user_pref("widget.use-xdg-desktop-portal.mime-handler", 0);
+        user_pref("widget.use-xdg-desktop-portal.location", 0);
+        user_pref("widget.use-xdg-desktop-portal.open-uri", 0);
+        user_pref("extensions.getAddons.cache.enabled", false);
+        user_pref("extensions.systemAddon.update.enabled", false);
+        user_pref("browser.shell.checkDefaultBrowser", false);
+        user_pref("browser.slowStartup.notificationDisabled", true);
+        user_pref("browser.LaterRun.enabled", false);
+        user_pref("privacy.resistFingerprinting", false);
+        user_pref("privacy.fingerprintingProtection", true);
+        user_pref("privacy.fingerprintingProtection.overrides", "${fppOverrides}");
+        user_pref("privacy.fingerprintingProtection.granularOverrides", ${builtins.toJSON fppGranularOverrides});
+        user_pref("webgl.disabled", false);
+        user_pref("librewolf.webgl.prompt", false);
+        user_pref("layout.css.prefers-color-scheme.content-override", 0);
+        user_pref("ui.systemUsesDarkTheme", 1);
+        user_pref("browser.theme.content-theme", 0);
+        user_pref("browser.theme.toolbar-theme", 0);
+        user_pref("browser.theme.unified-color-scheme", true);
+      '';
+    in
     {
+      xdg.configFile."librewolf/userChrome.css".source = userChromeCss;
+      xdg.configFile."librewolf/userContent.css".source = userContentCss;
+
+      home.activation.librewolfUserChrome = lib.hm.dag.entryAfter [ "linkGeneration" ] ''
+        if [ -f "$HOME/.librewolf/librewolf.overrides.cfg" ] && [ -d "$HOME/.config/librewolf/librewolf" ]; then
+          install -m 0644 "$HOME/.librewolf/librewolf.overrides.cfg" "$HOME/.config/librewolf/librewolf/librewolf.overrides.cfg"
+        fi
+        for base in "$HOME/.config/librewolf/librewolf" "$HOME/.librewolf"; do
+          [ -d "$base" ] || continue
+          for prof in "$base"/*; do
+            [ -d "$prof" ] || continue
+            case "$(basename "$prof")" in
+              "Profile Groups"|"Crash Reports"|"Pending Pings"|"native-messaging-hosts") continue ;;
+            esac
+            mkdir -p "$prof/chrome"
+            if ! cmp -s ${userChromeCss} "$prof/chrome/userChrome.css"; then
+              install -m 0644 ${userChromeCss} "$prof/chrome/userChrome.css"
+            fi
+            if ! cmp -s ${userContentCss} "$prof/chrome/userContent.css"; then
+              install -m 0644 ${userContentCss} "$prof/chrome/userContent.css"
+            fi
+            if ! cmp -s ${fastUserJs} "$prof/user.js"; then
+              install -m 0644 ${fastUserJs} "$prof/user.js"
+            fi
+          done
+        done
+      '';
+
+      systemd.user.services.librewolf-prewarm = {
+        Unit = {
+          Description = "Prewarm LibreWolf binaries and startup cache into RAM page cache";
+          After = [ "graphical-session.target" ];
+        };
+        Service = {
+          Type = "oneshot";
+          ExecStart = pkgs.writeShellScript "librewolf-prewarm" ''
+            lw_bin="$(readlink -f "${config.programs.librewolf.finalPackage}/lib/librewolf/libxul.so" 2>/dev/null || true)"
+            if [ -n "$lw_bin" ]; then
+              lw_dir="$(dirname "$lw_bin")"
+              cat "$lw_dir/libxul.so" "$lw_dir/omni.ja" "$lw_dir/browser/omni.ja" >/dev/null 2>&1 || true
+            fi
+            cat "$HOME"/.cache/librewolf/*/startupCache/* "$HOME"/.cache/librewolf/*/shader-cache/* "$HOME"/.config/librewolf/librewolf/*/*.sqlite >/dev/null 2>&1 || true
+          '';
+        };
+        Install = {
+          WantedBy = [ "graphical-session.target" ];
+        };
+      };
+
       programs.librewolf = {
         enable = true;
+        settings = {
+          "toolkit.legacyUserProfileCustomizations.stylesheets" = true;
+          "browser.startup.blankWindow" = true;
+          "browser.startup.preXulSkeletonUI" = false;
+          "browser.newtab.preload" = true;
+          "dom.ipc.forkserver.enable" = true;
+          "dom.ipc.processPrelaunch.enabled" = true;
+          "gfx.webrender.all" = true;
+          "gfx.webrender.program-binary-disk" = true;
+          "gfx.webrender.precache-shaders" = true;
+          "widget.use-xdg-desktop-portal.settings" = 0;
+          "widget.use-xdg-desktop-portal.file-picker" = 0;
+          "widget.use-xdg-desktop-portal.mime-handler" = 0;
+          "widget.use-xdg-desktop-portal.location" = 0;
+          "widget.use-xdg-desktop-portal.open-uri" = 0;
+          "extensions.getAddons.cache.enabled" = false;
+          "extensions.systemAddon.update.enabled" = false;
+          "browser.shell.checkDefaultBrowser" = false;
+          "browser.slowStartup.notificationDisabled" = true;
+          "browser.LaterRun.enabled" = false;
+          "privacy.resistFingerprinting" = false;
+          "privacy.fingerprintingProtection" = true;
+          "privacy.fingerprintingProtection.overrides" = fppOverrides;
+          "privacy.fingerprintingProtection.granularOverrides" = fppGranularOverrides;
+          "webgl.disabled" = false;
+          "librewolf.webgl.prompt" = false;
+          "layout.css.prefers-color-scheme.content-override" = 0;
+          "ui.systemUsesDarkTheme" = 1;
+          "browser.theme.content-theme" = 0;
+          "browser.theme.toolbar-theme" = 0;
+          "browser.theme.unified-color-scheme" = true;
+        };
         policies = {
           DisableTelemetry = true;
           DisableFirefoxStudies = true;
@@ -130,10 +254,11 @@
             "privacy.query_stripping.enabled.pbmode" = { Value = true; Status = "locked"; };
             "privacy.globalprivacycontrol.enabled" = { Value = true; Status = "locked"; };
 
-            # Fingerprinting protection without breaking dark mode, local +07:00 timezone, or high refresh rate
+            # Fingerprinting protection without breaking dark mode, local +07:00 timezone, high refresh rate, native scale, or WebGL/canvas apps
             "privacy.resistFingerprinting" = { Value = false; Status = "locked"; };
             "privacy.fingerprintingProtection" = { Value = true; Status = "locked"; };
-            "privacy.fingerprintingProtection.overrides" = { Value = "+AllTargets,-CSSPrefersColorScheme,-JSDateTimeUTC,-FrameRate"; Status = "locked"; };
+            "privacy.fingerprintingProtection.overrides" = { Value = fppOverrides; Status = "locked"; };
+            "privacy.fingerprintingProtection.granularOverrides" = { Value = fppGranularOverrides; Status = "locked"; };
             "webgl.disabled" = { Value = false; Status = "locked"; };
 
             # Process sandboxing, Fission site isolation, & HTTPS-Only hardening
@@ -199,8 +324,9 @@
             "widget.dmabuf.force-enabled" = { Value = true; Status = "locked"; };
             "privacy.userContext.enabled" = { Value = true; Status = "locked"; };
             "privacy.userContext.ui.enabled" = { Value = true; Status = "locked"; };
-            "ui.systemUsesDarkTheme" = { Value = 1; Status = "default"; };
-            "layout.css.prefers-color-scheme.content-override" = { Value = 0; Status = "default"; };
+            "ui.systemUsesDarkTheme" = { Value = 1; Status = "locked"; };
+            "layout.css.prefers-color-scheme.content-override" = { Value = 0; Status = "locked"; };
+            "browser.theme.unified-color-scheme" = { Value = true; Status = "locked"; };
             "browser.search.suggest.enabled" = { Value = true; Status = "default"; };
             "browser.urlbar.suggest.searches" = { Value = true; Status = "default"; };
             "general.smoothScroll" = { Value = true; Status = "default"; };
@@ -210,6 +336,16 @@
             "browser.cache.memory.capacity" = { Value = 131072; Status = "default"; };
             "browser.shell.checkDefaultBrowser" = { Value = false; Status = "locked"; };
             "widget.use-xdg-desktop-portal.mime-handler" = { Value = 0; Status = "default"; };
+            "widget.use-xdg-desktop-portal.settings" = { Value = 0; Status = "default"; };
+            "widget.use-xdg-desktop-portal.file-picker" = { Value = 0; Status = "default"; };
+            "widget.use-xdg-desktop-portal.location" = { Value = 0; Status = "default"; };
+            "widget.use-xdg-desktop-portal.open-uri" = { Value = 0; Status = "default"; };
+            "gfx.webrender.program-binary-disk" = { Value = true; Status = "default"; };
+            "gfx.webrender.precache-shaders" = { Value = true; Status = "default"; };
+            "dom.ipc.forkserver.enable" = { Value = true; Status = "default"; };
+            "browser.startup.blankWindow" = { Value = true; Status = "default"; };
+            "browser.newtab.preload" = { Value = true; Status = "default"; };
+            "toolkit.legacyUserProfileCustomizations.stylesheets" = { Value = true; Status = "locked"; };
           };
 
           SearchEngines = {
@@ -245,7 +381,7 @@
           ExtensionSettings = {
             "uBlock0@raymondhill.net" = {
               install_url = "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi";
-              installation_mode = "force_installed";
+              installation_mode = "normal_installed";
               private_browsing = true;
               default_area = "navbar";
             };
@@ -254,7 +390,13 @@
             };
             "@testpilot-containers" = {
               install_url = "https://addons.mozilla.org/firefox/downloads/latest/multi-account-containers/latest.xpi";
-              installation_mode = "force_installed";
+              installation_mode = "normal_installed";
+              private_browsing = true;
+              default_area = "navbar";
+            };
+            "addon@darkreader.org" = {
+              install_url = "https://addons.mozilla.org/firefox/downloads/latest/darkreader/latest.xpi";
+              installation_mode = "normal_installed";
               private_browsing = true;
               default_area = "navbar";
             };

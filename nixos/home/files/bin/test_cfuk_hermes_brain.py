@@ -143,6 +143,12 @@ class CfukHermesBrainTests(unittest.TestCase):
         self.assertEqual([c["source_msg_id"] for c in ctx], ["d1", "d2"])
         self.assertTrue(ctx[1]["is_anchor"])
 
+        # Explicit 0 must not fall back to default 5
+        only_d2 = self.idx.thread_context("discord_chan", "d2", before=0, after=0)
+        self.assertEqual([c["source_msg_id"] for c in only_d2], ["d2"])
+        only_d1 = self.idx.thread_context("discord_chan", "d1", before=0, after=0)
+        self.assertEqual([c["source_msg_id"] for c in only_d1], ["d1"])
+
     def test_player_and_world_lookup_combines_db_warps_and_bluemap(self):
         bazaar = self.idx.player_and_world_lookup("Bazaar")
         self.assertTrue(bazaar["found"])
@@ -321,6 +327,16 @@ class CfukHermesBrainTests(unittest.TestCase):
         mcr.LAST_BOT_ADDRESSED = ("", 0.0)
         ok_100s, reason_100s = mcr.should_respond("wrb3", "can i take 10 obsidian from your private stach on the villager island", is_dm=False)
         self.assertFalse(ok_100s, reason_100s)
+
+        # 9. is_bot_echo: short sent replies (<8 chars) only match exact / t-prefix, not substrings
+        mcr.BOT_SENT_HISTORY.clear()
+        mcr.BOT_SENT_HISTORY.append(("no", mcr.time.time()))
+        self.assertTrue(mcr.is_bot_echo("no"))
+        self.assertTrue(mcr.is_bot_echo("tno"))
+        self.assertFalse(mcr.is_bot_echo("anyone know where spawn is"))
+        mcr.BOT_SENT_HISTORY.append(("heading back", mcr.time.time()))
+        self.assertTrue(mcr.is_bot_echo("yeah heading back now"))
+        mcr.BOT_SENT_HISTORY.clear()
 
 
 if __name__ == "__main__":

@@ -1,44 +1,72 @@
 model:
   provider: aistudio2api
-  default: gemini-4-argon-high
+  default: gemini-4-neon-xhigh
   max_tokens: 65536
   aliases:
-    aistudio: aistudio2api/gemini-4-argon-high
-    argon: aistudio2api/gemini-4-argon-high
-    argon-high: aistudio2api/gemini-4-argon-high
-    argon-med: aistudio2api/gemini-4-argon-high
-    argon-low: aistudio2api/gemini-4-argon-high
-    agy-argon: antigravity-manager/gemini-4-argon-high
+    neon: aistudio2api/gemini-4-neon-xhigh
+    neon-xhigh: aistudio2api/gemini-4-neon-xhigh
+    neon-high: aistudio2api/gemini-4-neon-high
+    agy-neon: agy-gateway/gemini-4-neon-xhigh
+    hydrogen: aistudio2api/gemini-4-hydrogen-high
+    hydrogen-high: aistudio2api/gemini-4-hydrogen-high
+    hydrogen-med: aistudio2api/gemini-4-hydrogen-medium
+    agy-hydrogen: agy-gateway/gemini-4-hydrogen-xhigh
+    agy-hydrogen-med: agy-gateway/gemini-4-hydrogen-medium
+    aistudio: aistudio2api/gemini-4-neon-xhigh
+    argon: agy-gateway/gemini-4-argon-high
+    argon-high: agy-gateway/gemini-4-argon-high
+    argon-med: agy-gateway/gemini-4-argon-high
+    argon-low: agy-gateway/gemini-4-argon-high
+    agy-argon: agy-gateway/gemini-4-argon-high
     aistudio-flash: aistudio2api/gemini-3.8-flash-high
-    opus: antigravity-manager/claude-opus-4-6-thinking
-    claude-opus: antigravity-manager/claude-opus-4-6-thinking
-    opus-5.5: antigravity-manager/claude-opus-5-5-high
-    flash-high: antigravity-manager/gemini-3.8-flash-high
-    flash-med: antigravity-manager/gemini-3.8-flash-high
-    flash-low: antigravity-manager/gemini-3.8-flash-high
-    flash: antigravity-manager/gemini-3.8-flash-high
-    antigravity: antigravity-manager/gemini-4-argon-high
-    lite: antigravity-manager/gemini-3.1-flash-lite
-    tab-lite: antigravity-manager/tab_flash_lite_preview
+    opus: agy-gateway/claude-opus-4-6-thinking
+    claude-opus: agy-gateway/claude-opus-4-6-thinking
+    opus-5.5: agy-gateway/claude-opus-5-5-high
+    flash-high: aistudio2api/gemini-3.8-flash-high
+    flash-med: aistudio2api/gemini-3.8-flash-high
+    flash-low: aistudio2api/gemini-3.8-flash-high
+    flash: aistudio2api/gemini-3.8-flash-high
+    agy-flash: agy-gateway/gemini-3.8-flash-high
+    antigravity: agy-gateway/gemini-4-neon-xhigh
+    lite: agy-gateway/gemini-3.1-flash-lite
+    tab-lite: agy-gateway/tab_flash_lite_preview
 providers:
-  aistudio2api:
-    api: http://134.185.85.64:2048/v1
-    default_model: gemini-4-argon-high
-    key_env: AISTUDIO2API_API_KEY
-  antigravity-manager:
-    name: Antigravity Manager
-    api: http://134.185.85.64:8045/v1
-    default_model: gemini-4-argon-high
-    key_env: AGY_ROTATOR_API_KEY
+  agy-gateway:
+    name: Antigravity Gateway
+    api: https://agy.hh18.dpdns.org/v1
+    default_model: gemini-4-neon-xhigh
+    key_env: AGY_GATEWAY_API_KEY
     transport: chat_completions
     discover_models: true
+    request_timeout_seconds: 600
+    stale_timeout_seconds: 600
+  aistudio2api:
+    api: http://127.0.0.1:2048/v1
+    default_model: gemini-4-neon-xhigh
+    key_env: AISTUDIO2API_API_KEY
+    request_timeout_seconds: 600
+    stale_timeout_seconds: 600
 fallback_providers:
-  - provider: antigravity-manager
-    model: gemini-4-argon-high
+  - provider: agy-gateway
+    model: gemini-4-neon-xhigh
+  - provider: aistudio2api
+    model: gemini-4-hydrogen-high
+  - provider: agy-gateway
+    model: gemini-4-hydrogen-xhigh
   - provider: aistudio2api
     model: gemini-3.8-flash-high
-  - provider: antigravity-manager
+  - provider: agy-gateway
     model: gemini-3.8-flash-high
+cron:
+  model: gemini-4-hydrogen-medium
+  model_provider: aistudio2api
+  fallback_providers:
+    - provider: agy-gateway
+      model: gemini-4-hydrogen-medium
+    - provider: aistudio2api
+      model: gemini-3.8-flash-high
+    - provider: agy-gateway
+      model: gemini-3.8-flash-high
 credential_pool_strategies:
   default: fill_first
 browser:
@@ -58,7 +86,15 @@ display:
       thinking_progress: true
       interim_assistant_messages: false
       tool_preview_length: 80
+    discord:
+      tool_progress: all
+      tool_progress_grouping: accumulate
+      cleanup_progress: true
+      thinking_progress: true
+      interim_assistant_messages: false
+      tool_preview_length: 80
   reasoning: false
+  file_mutation_verifier: true
 telegram:
   streaming: true
   allow_from:
@@ -72,16 +108,28 @@ approvals:
   unattended_mode: auto
 plugins:
   enabled:
+    - instant-model-control
+    - memory-wiki
     - session-access
-    - parallel-orders
+    - skill-hint
   disabled:
-    - copilot-provider
     - copilot-acp-provider
+    - copilot-provider
+    - parallel-orders
   entries:
     session-access:
       allow_tool_override: false
     parallel-orders:
       allow_tool_override: false
+    memory-wiki:
+      allow_tool_override: false
+  hermes-memory-store:
+    db_path: $HERMES_HOME/memory_store.db
+    auto_extract: false
+    default_trust: 0.5
+    min_trust_threshold: 0.3
+    hrr_dim: 1024
+    hrr_weight: 0.3
 tools:
   terminal:
     auto_approve: true
@@ -98,8 +146,16 @@ onboarding:
     busy_input_prompt: true
     profile_build_offered: true
     tool_progress_prompt: true
-_config_version: 40
+_config_version: 46
 mcp_servers:
+  cfuk-archive:
+    command: /home/aesc/discord-coop/.venv/bin/python
+    args:
+      - /home/aesc/discord-coop/cfuk_mcp/server.py
+    lazy: true
+    idle_timeout_seconds: 120
+    connect_timeout: 60.0
+    enabled: true
   paddleocr:
     command: /home/aesc/.local/bin/paddleocr-mcp-local
     connect_timeout: 240.0
@@ -112,7 +168,7 @@ mcp_servers:
       - /home/aesc/.local/lib/factory_mcp_adapter.py
     lazy: true
     idle_timeout_seconds: 120
-    enabled: true
+    enabled: false
   agy-control:
     command: /home/aesc/agy-control-mcp/scripts/agy-control-mcp
     args:
@@ -143,14 +199,14 @@ mcp_servers:
       - /home/aesc/.local/lib/desktop_computer_use_mcp.py
     lazy: true
     idle_timeout_seconds: 120
-    enabled: true
+    enabled: false
   browser-automation-mcp:
     command: /run/current-system/sw/bin/python3
     args:
       - /home/aesc/.local/lib/browser_automation_mcp.py
     lazy: true
     idle_timeout_seconds: 120
-    enabled: true
+    enabled: false
   minecraft-ops-mcp:
     command: /run/current-system/sw/bin/python3
     args:
@@ -171,14 +227,78 @@ mcp_servers:
       - /home/aesc/.local/lib/fast_chat_mcp.py
     lazy: true
     idle_timeout_seconds: 120
-    enabled: true
+    enabled: false
   parallel-ops-mcp:
     command: /run/current-system/sw/bin/python3
     args:
       - /home/aesc/.local/lib/parallel_ops_mcp.py
     lazy: true
     idle_timeout_seconds: 120
+    enabled: false
+  sysadmin-nixos-mcp:
+    command: /run/current-system/sw/bin/python3
+    args:
+      - /home/aesc/.local/lib/sysadmin_nixos_systemd_mcp.py
+    lazy: true
+    idle_timeout_seconds: 120
+    enabled: false
+  sysadmin-linux-ops-mcp:
+    command: /run/current-system/sw/bin/python3
+    args:
+      - /home/aesc/.local/lib/sysadmin_linux_ops_mcp.py
+    lazy: true
+    idle_timeout_seconds: 120
+    enabled: false
+  sysadmin-network-sec-mcp:
+    command: /run/current-system/sw/bin/python3
+    args:
+      - /home/aesc/.local/lib/sysadmin_network_sec_mcp.py
+    lazy: true
+    idle_timeout_seconds: 120
+    enabled: false
+  web-browser-deep-mcp:
+    command: /run/current-system/sw/bin/python3
+    args:
+      - /home/aesc/.local/lib/web_browser_deep_mcp.py
+    lazy: true
+    idle_timeout_seconds: 120
+    enabled: false
+  social-media-hub-mcp:
+    command: /run/current-system/sw/bin/python3
+    args:
+      - /home/aesc/.local/lib/social_media_hub_mcp.py
+    lazy: true
+    idle_timeout_seconds: 120
+    enabled: false
+  social-platforms-ext-mcp:
+    command: /run/current-system/sw/bin/python3
+    args:
+      - /home/aesc/.local/lib/social_platforms_ext_mcp.py
+    lazy: true
+    idle_timeout_seconds: 120
+    enabled: false
+  automation-orchestrator-mcp:
+    command: /run/current-system/sw/bin/python3
+    args:
+      - /home/aesc/.local/lib/automation_orchestrator_mcp.py
+    lazy: true
+    idle_timeout_seconds: 120
+    enabled: false
+  devops-infra-automation-mcp:
+    command: /run/current-system/sw/bin/python3
+    args:
+      - /home/aesc/.local/lib/devops_infra_automation_mcp.py
+    lazy: true
+    idle_timeout_seconds: 120
+    enabled: false
+  craft-anything:
+    args:
+      - "mcp"
+    command: "/home/aesc/.local/opt/craft-anything/bin/craft-anything-cli"
     enabled: true
+    lazy: true
+    idle_timeout_seconds: 120
+    connect_timeout: 60.0
 platform_toolsets:
   cli:
     - browser
@@ -210,6 +330,76 @@ known_plugin_toolsets:
   cli:
     - a2a
     - spotify
+  acp:
+    - homeassistant
+    - yuanbao
+  webhook:
+    - homeassistant
+    - yuanbao
+  a2a:
+    - yuanbao
+  api_server:
+    - yuanbao
+  bluebubbles:
+    - yuanbao
+  buzz:
+    - yuanbao
+  cron:
+    - yuanbao
+  dingtalk:
+    - yuanbao
+  discord:
+    - yuanbao
+  email:
+    - yuanbao
+  feishu:
+    - yuanbao
+  google_chat:
+    - yuanbao
+  homeassistant:
+    - yuanbao
+  irc:
+    - yuanbao
+  line:
+    - yuanbao
+  matrix:
+    - yuanbao
+  mattermost:
+    - yuanbao
+  msgraph_webhook:
+    - yuanbao
+  ntfy:
+    - yuanbao
+  photon:
+    - yuanbao
+  qqbot:
+    - yuanbao
+  raft:
+    - yuanbao
+  relay:
+    - yuanbao
+  signal:
+    - yuanbao
+  simplex:
+    - yuanbao
+  slack:
+    - yuanbao
+  sms:
+    - yuanbao
+  teams:
+    - yuanbao
+  telegram:
+    - yuanbao
+  wecom:
+    - yuanbao
+  wecom_callback:
+    - yuanbao
+  weixin:
+    - yuanbao
+  whatsapp:
+    - yuanbao
+  whatsapp_cloud:
+    - yuanbao
 known_builtin_toolsets:
   cli:
     - browser
@@ -242,11 +432,27 @@ known_builtin_toolsets:
     - yuanbao
 agent:
   reasoning_effort: high
-  api_max_retries: 6
+  reasoning_overrides:
+    gemini-4-neon-xhigh: xhigh
+    gemini-4-neon-high: high
+    gemini-4-hydrogen-xhigh: xhigh
+    gemini-4-hydrogen-high: high
+    gemini-4-hydrogen-medium: medium
+    gemini-3.8-flash-high: high
+    gemini-4-argon-high: high
+  api_max_retries: 1
+  local_stream_stale_timeout: 600
+  verify_guidance: true
+  stall_guards: true
+  task_completion_guidance: true
+  budget_warning_ratio: 0.75
+  run_budget_seconds: 2400
 web:
   backend: keenable
   extract_backend: keenable
 platforms:
+  discord:
+    enabled: true
   telegram:
     enabled: true
     home_channel:
@@ -254,3 +460,44 @@ platforms:
       chat_id: '@TELEGRAM_USER_ID@'
       name: Trong
       user_id: '@TELEGRAM_USER_ID@'
+    extra:
+      fallback_ips:
+        - 149.154.167.220
+        - 149.154.167.99
+        - 149.154.166.110
+compression:
+  enabled: true
+  threshold: 0.5
+  threshold_tokens: 256000
+  tail_mode: lean
+  protect_last_n: 20
+  proactive_prune_tokens: 64000
+  proactive_prune_min_result_chars: 8000
+  proactive_prune_min_reclaim_tokens: 8192
+  micro_compact: false
+memory:
+  memory_char_limit: 6000
+  user_char_limit: 3500
+  nudge_interval: 5
+  provider: holographic
+computer_use:
+  cua_telemetry: false
+tool_loop_guardrails:
+  hard_stop_enabled: true
+  loop_caps:
+    max_web_searches: 15
+curator:
+  backup:
+    enabled: true
+    keep: 5
+skills:
+  ledger: true
+  ledger_max_bytes: 10485760
+telemetry:
+  shared_metrics:
+    enabled: false
+    send: false
+    offer_version: 2
+_left_core_scoped:
+  - homeassistant
+  - yuanbao

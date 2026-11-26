@@ -1,9 +1,6 @@
 services:
   antigravity-manager:
-    build:
-      context: ./src
-      dockerfile: docker/Dockerfile
-    image: antigravity-manager:5.0.0-local
+    image: lbjlaq/antigravity-manager:v5.0.5-beta.2
     container_name: antigravity-manager
     ports:
       - "127.0.0.1:8045:8045"

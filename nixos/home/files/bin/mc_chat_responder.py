@@ -79,12 +79,14 @@ def _load_local_secret(env_var: str, env_file: str, file_key: str) -> str:
     return "not-needed"
 
 FAST_BRIDGE_ENDPOINTS = [
+    ("https://agy.hh18.dpdns.org/v1/chat/completions", "gemini-4-hydrogen-low", _load_local_secret("AGY_GATEWAY_API_KEY", ".hermes/.env", "AGY_ROTATOR_API_KEY")),
     ("http://127.0.0.1:2048/v1/chat/completions", "gemini-4-hydrogen-low", _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY")),
-    ("http://127.0.0.1:8045/v1/chat/completions", "gemini-4-hydrogen-low", _load_local_secret("AGY_ROTATOR_API_KEY", ".antigravity_tools/gui_config.json", "api_key")),
-    ("http://127.0.0.1:2048/v1/chat/completions", "gemini-4-hydrogen-xhigh", _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY")),
-    ("http://127.0.0.1:8045/v1/chat/completions", "gemini-4-hydrogen-xhigh", _load_local_secret("AGY_ROTATOR_API_KEY", ".antigravity_tools/gui_config.json", "api_key")),
+    ("https://agy.hh18.dpdns.org/v1/chat/completions", "gemini-4-hydrogen-high", _load_local_secret("AGY_GATEWAY_API_KEY", ".hermes/.env", "AGY_ROTATOR_API_KEY")),
+    ("http://127.0.0.1:2048/v1/chat/completions", "gemini-4-hydrogen-high", _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY")),
+    ("https://agy.hh18.dpdns.org/v1/chat/completions", "gemini-4-neon-high", _load_local_secret("AGY_GATEWAY_API_KEY", ".hermes/.env", "AGY_ROTATOR_API_KEY")),
+    ("http://127.0.0.1:2048/v1/chat/completions", "gemini-4-neon-high", _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY")),
+    ("https://agy.hh18.dpdns.org/v1/chat/completions", "gemini-3.8-flash-high", _load_local_secret("AGY_GATEWAY_API_KEY", ".hermes/.env", "AGY_ROTATOR_API_KEY")),
     ("http://127.0.0.1:2048/v1/chat/completions", "gemini-3.8-flash-high", _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY")),
-    ("http://127.0.0.1:8045/v1/chat/completions", "gemini-3.8-flash-high", _load_local_secret("AGY_ROTATOR_API_KEY", ".antigravity_tools/gui_config.json", "api_key")),
 ]
 
 logging.basicConfig(
@@ -287,7 +289,7 @@ def _content_tokens(text: str) -> set[str]:
         if len(w) >= 2 and w not in _FILLER_TOKENS and w not in known_nicks
     }
 
-CFUK_MEMORY_DIR = "/home/aesc/cfuk_discord_archive/cfuk_memory"
+CFUK_MEMORY_DIR = "/home/aesc/CFUK/archive/cfuk_memory"
 CFUK_MEMORY_DB = os.path.join(CFUK_MEMORY_DIR, "cfuk_memory.db")
 INGAME_LIVE_JSONL = os.path.join(CFUK_MEMORY_DIR, "ingame_live.jsonl")
 _MEM_CONN = None
@@ -555,7 +557,7 @@ def is_bot_echo(msg: str) -> bool:
             return True
         if clean_m.startswith("t") and clean_m[1:].strip() == sent_text:
             return True
-        if sent_text in clean_m or (len(clean_m) > 12 and clean_m in sent_text):
+        if (len(sent_text) >= 8 and sent_text in clean_m) or (len(clean_m) > 12 and clean_m in sent_text):
             return True
     return False
 
@@ -860,7 +862,6 @@ _SOCIAL_PATTERN = re.compile(
     r"(?:how(?:'s| is| are)?\s+(?:it going|everyone|things|u|you|ya|ye|life)|what(?:'s| is)?\s+(?:good|new|happening|up|the move|the plan|cooking)|(?:anyone|any1|anybody)\s+(?:on|online|here|around|about|playing)|u guys?\s+(?:on|online|here|playing|doing))",
     re.IGNORECASE,
 )
-import random as _rng
 
 _SHORT_ACK_OR_REACTION_RE = re.compile(
     r"^(?:ok+|okay+|k+|ty|thx|thanks|np|yw|lol+|lmao+|rofl|haha+|hah+|hehe+|"
@@ -1214,7 +1215,7 @@ def query_gemini_brain(sender: str, message: str, is_dm: bool = False, reason: s
                 f"Sender metadata: clean={clean_sender}, nick={nick}, Broonie/Boss={is_broonie_user}, Owner={is_owner_user}.\n"
                 f"Reply cleanly in plain ASCII chat text (no '<{ACTIVE_USER}>' prefix, NO 'fr'/'ngl'/'tbh'). "
                 f"For any question about CFUK lore, history, players, Discord, forums, news, Steam, podcasts, YouTube, or builds, "
-                f"ALWAYS use cfuk_search / cfuk_media_search / cfuk_warps_and_stats, or web_search / web_extract for live info."
+                f"ALWAYS use cfuk_search / cfuk_media_search / cfuk_player_and_world_lookup, or web_search / web_extract for live info."
             )
             if h_attempt == 1 and rejected_hermes:
                 extra_guidance += (
@@ -1591,7 +1592,8 @@ def _compositor_windows(context):
             children = node.get(key,[])
             if not isinstance(children,list):
                 raise InputRefused('malformed Sway children')
-            for child in children: walk(child)
+            for child in children:
+                walk(child)
     walk(tree)
     return result
 

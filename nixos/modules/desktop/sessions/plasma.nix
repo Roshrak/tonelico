@@ -103,7 +103,7 @@
       # and is an explicit 11-session allowlist.
 
       # ---- Minimal application set ---------------------------------------------
-      # Remove obvious duplicates; kitty / nautilus / file-roller / seahorse /
+      # Remove obvious duplicates; kitty / luciole / file-roller / seahorse /
       # mpv remain the global tools. Core Plasma pieces (Dolphin, Spectacle,
       # KRunner, System Settings, Info Center) are kept.
       environment.plasma6.excludePackages = with pkgs.kdePackages; [

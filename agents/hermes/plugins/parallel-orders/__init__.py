@@ -1206,7 +1206,9 @@ def _should_defer_to_builtin_busy_handler(event: Any) -> bool:
 
 
 _DESIRED_FALLBACK_CHAIN = [
-    {"provider": "antigravity-manager", "model": "gemini-4-argon-high"},
+    {"provider": "antigravity-manager", "model": "gemini-4-hydrogen-high"},
+    {"provider": "aistudio2api", "model": "gemini-4-neon-high"},
+    {"provider": "antigravity-manager", "model": "gemini-4-neon-high"},
     {"provider": "aistudio2api", "model": "gemini-3.8-flash-high"},
     {"provider": "antigravity-manager", "model": "gemini-3.8-flash-high"},
 ]
@@ -1291,7 +1293,20 @@ def _patch_fallback_model_continuation() -> None:
         def patched_classify_api_error(error, *args, **kwargs):
             classified = orig_classify(error, *args, **kwargs)
             with suppress(Exception):
-                if classified.reason not in _tae._CONTEXT_OVERFLOW_REASONS:
+                overflow_reasons = getattr(
+                    _tr,
+                    "_OVERFLOW_REASONS",
+                    getattr(
+                        _tae,
+                        "_CONTEXT_OVERFLOW_REASONS",
+                        (
+                            FailoverReason.long_context_tier,
+                            FailoverReason.payload_too_large,
+                            FailoverReason.context_overflow,
+                        ),
+                    ),
+                )
+                if classified.reason not in overflow_reasons:
                     classified.retryable = True
                     if classified.reason in (
                         FailoverReason.billing,
@@ -1373,50 +1388,70 @@ def _patch_fallback_model_continuation() -> None:
         orig_interruptible_sleep = _tr._orig_interruptible_backoff_sleep
 
         @functools.wraps(orig_route_classified_error)
-        def patched_route_classified_error(agent, **kwargs):
+        def patched_route_classified_error(agent, *args, **kwargs):
             _normalize_agent_argon_routing(agent)
+            classified = args[1] if len(args) > 1 else kwargs.get("classified")
+            _retry = args[2] if len(args) > 2 else kwargs.get("_retry")
             retry_count = int(kwargs.get("retry_count", 0) or 0)
             max_retries = int(kwargs.get("max_retries", 6) or 6)
-            classified = kwargs.get("classified")
-            _retry = kwargs.get("_retry")
             api_messages = kwargs.get("api_messages")
             active_system_prompt = kwargs.get("active_system_prompt")
-            compression_attempts = kwargs.get("compression_attempts", 0)
-            reset_at = kwargs.get("reset_at")
+            error_context = kwargs.get("error_context")
+            reset_at = (
+                error_context.get("reset_at")
+                if isinstance(error_context, dict)
+                else kwargs.get("reset_at")
+            )
+            overflow_reasons = getattr(
+                _tr,
+                "_OVERFLOW_REASONS",
+                getattr(
+                    _tae,
+                    "_CONTEXT_OVERFLOW_REASONS",
+                    (
+                        FailoverReason.long_context_tier,
+                        FailoverReason.payload_too_large,
+                        FailoverReason.context_overflow,
+                    ),
+                ),
+            )
 
             if _is_primary_aistudio_argon(agent):
                 agent._argon_primary_retry_attempt = retry_count
                 required_retries = int(os.environ.get("HERMES_ARGON_PRIMARY_RETRIES", "5"))
+                if "max_retries" in kwargs:
+                    kwargs["max_retries"] = max(max_retries, required_retries + 1)
+                verdict = orig_route_classified_error(agent, *args, **kwargs)
                 if (
                     classified is not None
-                    and classified.reason not in _tae._CONTEXT_OVERFLOW_REASONS
+                    and classified.reason not in overflow_reasons
                     and retry_count <= required_retries
                 ):
-                    # Fall through to settle_unrecovered_error so it sleeps 3 minutes (180s) and retries AIStudio Argon
-                    return _tr._verdict(
-                        "fallthrough",
-                        retry_count=retry_count,
-                        max_retries=max(max_retries, required_retries + 1),
-                        compression_attempts=compression_attempts,
-                        active_system_prompt=active_system_prompt,
-                    )
+                    verdict.max_retries = max(getattr(verdict, "max_retries", max_retries), required_retries + 1)
+                    if getattr(verdict, "action", None) == "break" and not getattr(
+                        _retry, "restart_with_compressed_messages", False
+                    ):
+                        verdict.action = "fallthrough"
+                return verdict
 
-            elif getattr(agent, "_fallback_activated", False):
-                # On any fallback tier, immediately cascade to the next fallback on non-overflow error
-                if classified is not None and classified.reason not in _tae._CONTEXT_OVERFLOW_REASONS:
+            verdict = orig_route_classified_error(agent, *args, **kwargs)
+            if getattr(agent, "_fallback_activated", False):
+                if (
+                    getattr(verdict, "action", None) == "fallthrough"
+                    and classified is not None
+                    and classified.reason not in overflow_reasons
+                ):
                     if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
-                        active_system_prompt = _tr._arm_fallback_restart(
-                            agent, api_messages, active_system_prompt, _retry
-                        )
-                        return _tr._verdict(
-                            "break",
-                            retry_count=0,
-                            max_retries=max_retries,
-                            compression_attempts=0,
-                            active_system_prompt=active_system_prompt,
-                        )
-
-            return orig_route_classified_error(agent, **kwargs)
+                        arm_fn = getattr(_cl, "_arm_fallback_restart", getattr(_tr, "_arm_fallback_restart", None))
+                        if callable(arm_fn):
+                            active_system_prompt = arm_fn(
+                                agent, api_messages, active_system_prompt, _retry
+                            )
+                        verdict.action = "break"
+                        verdict.active_system_prompt = active_system_prompt
+                        verdict.retry_count = 0
+                        verdict.compression_attempts = 0
+            return verdict
 
         def patched_interruptible_backoff_sleep(agent, wait_time: float, *args, **kwargs) -> bool:
             if _is_primary_aistudio_argon(agent):

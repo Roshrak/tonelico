@@ -31,15 +31,9 @@
           trap '__morgan_preexec' DEBUG
           PROMPT_COMMAND="''${PROMPT_COMMAND:+$PROMPT_COMMAND; }__morgan_idle"
 
-          if [ -z "''${KITTY_CONFIG_DIRECTORY:-}" ]; then
-            case "''${XDG_CURRENT_DESKTOP:-}" in
-              *sway*|*Sway*) export KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/sway" ;;
-              *niri*|*Niri*) export KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/niri" ;;
-              *umbriel*|*Umbriel*) export KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/umbriel" ;;
-              *mango*|*Mango*) export KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/mango" ;;
-              *KDE*|*kde*|*Plasma*|*plasma*) export KITTY_CONFIG_DIRECTORY="$HOME/.config/kitty/profiles/kde" ;;
-            esac
-          fi
+          # Do not export KITTY_CONFIG_DIRECTORY from shell init: login-shell
+          # reentry in niri-session/start-umbriel would import it into the shared
+          # systemd/D-Bus env. The kitty wrapper resolves the live session profile.
         '';
       };
 

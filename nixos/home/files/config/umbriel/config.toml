@@ -82,7 +82,7 @@ hardware_cursor = false
 follows_focus = true
 
 [input.focus]
-follows_mouse = true
+follows_mouse = "always"
 hover_raises = false
 
 [input.keyboard]
@@ -243,7 +243,7 @@ unfocused = "#45475a"
 "Mod+Space" = { action = "spawn noctalia msg panel-toggle launcher", repeat = false }
 "Mod+S" = { action = "spawn noctalia msg panel-toggle control-center", repeat = false }
 "Mod+Comma" = { action = "spawn noctalia msg settings-toggle", repeat = false }
-"Mod+E" = { action = "spawn nautilus", repeat = false }
+"Mod+E" = { action = "spawn luciole", repeat = false }
 "Mod+Z" = { action = "spawn librewolf", repeat = false }
 "Mod+Escape" = { action = "spawn noctalia msg session lock", repeat = false }
 "Mod+Shift+E" = { action = "spawn noctalia msg panel-toggle session", repeat = false }

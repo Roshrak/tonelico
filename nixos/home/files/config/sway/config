@@ -63,7 +63,7 @@ client.urgent           #f38ba8 #1e1e2e #cdd6f4 #f38ba8   #f38ba8
 include ~/.config/sway/colors
 
 # Startup services
-exec --no-startup-id /run/current-system/sw/bin/bash -c 'if [ -x /run/current-system/sw/bin/sway-session-ready ]; then exec /run/current-system/sw/bin/sway-session-ready; else /run/current-system/sw/bin/systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK KITTY_CONFIG_DIRECTORY THEME_PROFILE NOCTALIA_STATE_HOME NOCTALIA_CONFIG_HOME QT_QPA_PLATFORMTHEME && /run/current-system/sw/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK KITTY_CONFIG_DIRECTORY THEME_PROFILE NOCTALIA_STATE_HOME NOCTALIA_CONFIG_HOME QT_QPA_PLATFORMTHEME && /run/current-system/sw/bin/systemctl --user restart xdg-desktop-portal-wlr xdg-desktop-portal; fi'
+exec --no-startup-id /run/current-system/sw/bin/bash -c 'if [ -x /run/current-system/sw/bin/sway-session-ready ]; then exec /run/current-system/sw/bin/sway-session-ready; else /run/current-system/sw/bin/systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK THEME_PROFILE NOCTALIA_STATE_HOME NOCTALIA_CONFIG_HOME QT_QPA_PLATFORMTHEME && /run/current-system/sw/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK THEME_PROFILE NOCTALIA_STATE_HOME NOCTALIA_CONFIG_HOME QT_QPA_PLATFORMTHEME && /run/current-system/sw/bin/systemctl --user restart xdg-desktop-portal-wlr xdg-desktop-portal; fi'
 exec --no-startup-id /home/aesc/.local/bin/clean-stray-sessions
 exec --no-startup-id /run/current-system/sw/bin/theme-profile-activate sway
 exec --no-startup-id kanshi --config /etc/kanshi/sway.conf
@@ -75,7 +75,7 @@ bindsym $mod+Return exec $term
 bindsym $mod+space exec noctalia msg panel-toggle launcher
 bindsym $mod+s exec noctalia msg panel-toggle control-center
 bindsym $mod+comma exec noctalia msg settings-toggle
-bindsym $mod+e exec nautilus
+bindsym $mod+e exec luciole
 bindsym $mod+z exec librewolf
 bindsym $mod+Escape exec noctalia msg session lock
 bindsym $mod+Shift+e exec noctalia msg panel-toggle session
@@ -97,7 +97,8 @@ bindsym XF86AudioPlay exec noctalia msg media toggle
 bindsym XF86AudioNext exec noctalia msg media next
 bindsym XF86AudioPrev exec noctalia msg media previous
 
-# Window control (matching Mango & Niri)
+# Window control (matching Hyprland, Mango, Niri, and Umbriel)
+floating_modifier $mod normal
 bindsym $mod+q kill
 bindsym $mod+Shift+q kill
 bindsym $mod+f fullscreen toggle
