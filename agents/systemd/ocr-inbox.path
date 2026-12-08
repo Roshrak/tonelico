@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch ~/OCR/To scan for incoming files to OCR
+
+[Path]
+PathChanged=/home/aesc/OCR/To scan
+MakeDirectory=yes
+Unit=ocr-inbox.service
+
+[Install]
+WantedBy=default.target

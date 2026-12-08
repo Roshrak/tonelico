@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""
+Hermes Zero-Quota Cross-Platform Process Watcher for SoftFac Orchestrator.
+- Linux/POSIX: uses os.pidfd_open(pid, 0) + select.poll() (0% CPU kernel wait)
+- Windows: uses Win32 WaitForSingleObject via ctypes
+Outputs structured JSON for Hermes completion notification.
+"""
+
+import json
+import os
+import sys
+import time
+
+
+def _read_log_tail(log_file: str | None) -> dict:
+    extra = {}
+    if log_file and os.path.exists(log_file):
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+                lines = [l.strip() for l in f if l.strip()]
+                extra["log_tail"] = lines[-10:] if len(lines) >= 10 else lines
+        except Exception as e:
+            extra["log_read_error"] = str(e)
+    return extra
+
+
+def _watch_pid_linux(pid: int, log_file: str | None = None) -> dict:
+    import select
+
+    t0 = time.time()
+    pidfd = None
+    try:
+        pidfd = os.pidfd_open(pid, 0)
+    except ProcessLookupError:
+        result = {
+            "status": "NOT_FOUND_OR_ALREADY_EXITED",
+            "pid": pid,
+            "exit_code": None,
+            "duration_seconds": 0,
+        }
+        result.update(_read_log_tail(log_file))
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return result
+    except OSError as exc:
+        result = {
+            "status": "ERROR",
+            "pid": pid,
+            "error": str(exc),
+            "exit_code": None,
+            "duration_seconds": 0,
+        }
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return result
+
+    try:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        poller.poll()  # Kernel-level wait: 0% CPU until process exits
+        duration = time.time() - t0
+        exit_code = None
+        try:
+            waited_pid, status = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                exit_code = os.waitstatus_to_exitcode(status)
+        except ChildProcessError:
+            pass
+        result = {
+            "status": "COMPLETED",
+            "pid": pid,
+            "exit_code": exit_code,
+            "duration_seconds": round(duration, 2),
+        }
+        result.update(_read_log_tail(log_file))
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return result
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+
+def _watch_pid_windows(pid: int, log_file: str | None = None) -> dict:
+    import ctypes
+    from ctypes import wintypes
+
+    SYNCHRONIZE = 0x00100000
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    INFINITE = 0xFFFFFFFF
+
+    k32 = ctypes.windll.kernel32
+    h_proc = k32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, wintypes.DWORD(pid))
+    if not h_proc:
+        err = k32.GetLastError()
+        result = {
+            "status": "NOT_FOUND_OR_ALREADY_EXITED",
+            "pid": pid,
+            "win32_error": err,
+            "exit_code": None,
+            "duration_seconds": 0,
+        }
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return result
+
+    t0 = time.time()
+    try:
+        wait_res = k32.WaitForSingleObject(h_proc, wintypes.DWORD(INFINITE))
+        duration = time.time() - t0
+        exit_code = wintypes.DWORD(0)
+        k32.GetExitCodeProcess(h_proc, ctypes.byref(exit_code))
+        result = {
+            "status": "COMPLETED",
+            "pid": pid,
+            "exit_code": int(exit_code.value),
+            "duration_seconds": round(duration, 2),
+            "wait_result": wait_res,
+        }
+        result.update(_read_log_tail(log_file))
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return result
+    finally:
+        k32.CloseHandle(h_proc)
+
+
+def watch_pid(pid: int, log_file: str | None = None) -> dict:
+    if sys.platform == "win32":
+        return _watch_pid_windows(pid, log_file)
+    return _watch_pid_linux(pid, log_file)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print(json.dumps({"error": "Usage: python hermes_pid_watcher.py <PID> [log_file]"}), flush=True)
+        sys.exit(1)
+
+    target_pid = int(sys.argv[1])
+    target_log = sys.argv[2] if len(sys.argv) > 2 else None
+    res = watch_pid(target_pid, target_log)
+    sys.exit(0 if res.get("status") == "COMPLETED" else 1)

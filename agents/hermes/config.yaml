@@ -1,72 +1,57 @@
 model:
   provider: aistudio2api
-  default: gemini-4-neon-xhigh
+  default: gemini-4-neon-medium
   max_tokens: 65536
   aliases:
-    neon: aistudio2api/gemini-4-neon-xhigh
+    neon: aistudio2api/gemini-4-neon-medium
     neon-xhigh: aistudio2api/gemini-4-neon-xhigh
     neon-high: aistudio2api/gemini-4-neon-high
-    agy-neon: agy-gateway/gemini-4-neon-xhigh
-    hydrogen: aistudio2api/gemini-4-hydrogen-high
+    hydrogen: aistudio2api/gemini-4-hydrogen-medium
     hydrogen-high: aistudio2api/gemini-4-hydrogen-high
     hydrogen-med: aistudio2api/gemini-4-hydrogen-medium
-    agy-hydrogen: agy-gateway/gemini-4-hydrogen-xhigh
-    agy-hydrogen-med: agy-gateway/gemini-4-hydrogen-medium
-    aistudio: aistudio2api/gemini-4-neon-xhigh
-    argon: agy-gateway/gemini-4-argon-high
-    argon-high: agy-gateway/gemini-4-argon-high
-    argon-med: agy-gateway/gemini-4-argon-high
-    argon-low: agy-gateway/gemini-4-argon-high
-    agy-argon: agy-gateway/gemini-4-argon-high
-    aistudio-flash: aistudio2api/gemini-3.8-flash-high
-    opus: agy-gateway/claude-opus-4-6-thinking
-    claude-opus: agy-gateway/claude-opus-4-6-thinking
-    opus-5.5: agy-gateway/claude-opus-5-5-high
-    flash-high: aistudio2api/gemini-3.8-flash-high
-    flash-med: aistudio2api/gemini-3.8-flash-high
-    flash-low: aistudio2api/gemini-3.8-flash-high
+    aistudio: aistudio2api/gemini-4-neon-medium
+    argon: aistudio2api/gemini-4-argon-high
+    argon-high: aistudio2api/gemini-4-argon-high
+    argon-med: aistudio2api/gemini-4-argon-medium
+    argon-low: aistudio2api/gemini-4-argon-low
+    aistudio-neon: aistudio2api/gemini-4-neon-medium
+    aistudio-neon-high: aistudio2api/gemini-4-neon-high
+    aistudio-hydrogen: aistudio2api/gemini-4-hydrogen-high
+    aistudio-hydrogen-med: aistudio2api/gemini-4-hydrogen-medium
+    neon-med: aistudio2api/gemini-4-neon-medium
+    neon-medium: aistudio2api/gemini-4-neon-medium
+    aistudio-neon-med: aistudio2api/gemini-4-neon-medium
+    aistudio-neon-medium: aistudio2api/gemini-4-neon-medium
+    neon-low: aistudio2api/gemini-4-neon-low
+    hydrogen-medium: aistudio2api/gemini-4-hydrogen-medium
+    hydrogen-xhigh: aistudio2api/gemini-4-hydrogen-xhigh
+    hydrogen-low: aistudio2api/gemini-4-hydrogen-low
+    argon-medium: aistudio2api/gemini-4-argon-medium
     flash: aistudio2api/gemini-3.8-flash-high
-    agy-flash: agy-gateway/gemini-3.8-flash-high
-    antigravity: agy-gateway/gemini-4-neon-xhigh
-    lite: agy-gateway/gemini-3.1-flash-lite
-    tab-lite: agy-gateway/tab_flash_lite_preview
 providers:
-  agy-gateway:
-    name: Antigravity Gateway
-    api: https://agy.hh18.dpdns.org/v1
-    default_model: gemini-4-neon-xhigh
-    key_env: AGY_GATEWAY_API_KEY
-    transport: chat_completions
-    discover_models: true
-    request_timeout_seconds: 600
-    stale_timeout_seconds: 600
   aistudio2api:
-    api: http://127.0.0.1:2048/v1
-    default_model: gemini-4-neon-xhigh
+    api: https://aistudio.hh18.dpdns.org/v1
+    default_model: gemini-4-neon-medium
     key_env: AISTUDIO2API_API_KEY
-    request_timeout_seconds: 600
-    stale_timeout_seconds: 600
+    request_timeout_seconds: 300
+    stale_timeout_seconds: 300
+    name: AIStudio2API Gateway
+  gemini-web2api:
+    name: Gemini Web2API Local
+    api: http://127.0.0.1:8007/v1
+    default_model: gemini-4-hydrogen-medium
+    key_env: GEMINI_WEB2API_API_KEY
+    transport: chat_completions
+    discover_models: false
+    request_timeout_seconds: 180
+    stale_timeout_seconds: 180
 fallback_providers:
-  - provider: agy-gateway
-    model: gemini-4-neon-xhigh
   - provider: aistudio2api
     model: gemini-4-hydrogen-high
-  - provider: agy-gateway
-    model: gemini-4-hydrogen-xhigh
-  - provider: aistudio2api
-    model: gemini-3.8-flash-high
-  - provider: agy-gateway
-    model: gemini-3.8-flash-high
 cron:
   model: gemini-4-hydrogen-medium
   model_provider: aistudio2api
-  fallback_providers:
-    - provider: agy-gateway
-      model: gemini-4-hydrogen-medium
-    - provider: aistudio2api
-      model: gemini-3.8-flash-high
-    - provider: agy-gateway
-      model: gemini-3.8-flash-high
+  fallback_providers: []
 credential_pool_strategies:
   default: fill_first
 browser:
@@ -112,6 +97,7 @@ plugins:
     - memory-wiki
     - session-access
     - skill-hint
+    - vision-pool-guard
   disabled:
     - copilot-acp-provider
     - copilot-provider
@@ -169,16 +155,6 @@ mcp_servers:
     lazy: true
     idle_timeout_seconds: 120
     enabled: false
-  agy-control:
-    command: /home/aesc/agy-control-mcp/scripts/agy-control-mcp
-    args:
-      - --client
-      - hermes
-    connect_timeout: 240
-    timeout: 3600
-    lazy: true
-    idle_timeout_seconds: 120
-    enabled: true
   doc-scanner-mcp:
     command: /run/current-system/sw/bin/python3
     args:
@@ -291,14 +267,6 @@ mcp_servers:
     lazy: true
     idle_timeout_seconds: 120
     enabled: false
-  craft-anything:
-    args:
-      - "mcp"
-    command: "/home/aesc/.local/opt/craft-anything/bin/craft-anything-cli"
-    enabled: true
-    lazy: true
-    idle_timeout_seconds: 120
-    connect_timeout: 60.0
 platform_toolsets:
   cli:
     - browser
@@ -431,22 +399,28 @@ known_builtin_toolsets:
     - x_search
     - yuanbao
 agent:
-  reasoning_effort: high
+  reasoning_effort: medium
   reasoning_overrides:
     gemini-4-neon-xhigh: xhigh
     gemini-4-neon-high: high
     gemini-4-hydrogen-xhigh: xhigh
     gemini-4-hydrogen-high: high
     gemini-4-hydrogen-medium: medium
-    gemini-3.8-flash-high: high
     gemini-4-argon-high: high
+    gemini-4-neon-low: low
+    gemini-4-neon-medium: medium
+    gemini-4-neon: medium
+    gemini-4-hydrogen-low: low
+    gemini-4-argon-medium: medium
+    gemini-4-argon-low: low
   api_max_retries: 1
-  local_stream_stale_timeout: 600
+  local_stream_stale_timeout: 300
   verify_guidance: true
   stall_guards: true
   task_completion_guidance: true
   budget_warning_ratio: 0.75
   run_budget_seconds: 2400
+  image_input_mode: text
 web:
   backend: keenable
   extract_backend: keenable
@@ -482,6 +456,7 @@ memory:
   provider: holographic
 computer_use:
   cua_telemetry: false
+  max_image_dimension: 1280
 tool_loop_guardrails:
   hard_stop_enabled: true
   loop_caps:
@@ -501,3 +476,84 @@ telemetry:
 _left_core_scoped:
   - homeassistant
   - yuanbao
+_left_core_installed:
+  - homeassistant
+  - spotify
+  - yuanbao
+delegation:
+  max_concurrent_children: 2
+  oneshot_max_children: 1
+auxiliary:
+  stream_only_base_urls:
+    - aistudio.hh18.dpdns.org
+  vision:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    timeout: 120
+    max_concurrency: 1
+    fallback_chain: []
+  compression:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+    timeout: 240
+  title_generation:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  approval:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  review:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  mcp:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  memory_query_rewrite:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  tts_audio_tags:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  voice_chat:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  triage_specifier:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  kanban_decomposer:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  profile_describer:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  goal_judge:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  group_router:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  curator:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  monitor:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []
+  background_review:
+    provider: aistudio2api
+    model: gemini-4-hydrogen-low
+    fallback_chain: []

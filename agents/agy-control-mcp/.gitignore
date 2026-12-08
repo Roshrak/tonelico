@@ -6,4 +6,5 @@ result-*
 var/
 .runtime
 .npm-cache/
+.serena/
 *.log

@@ -11,6 +11,36 @@ test("default budgets leave room for current AGY fast-model output and thinking"
   assert.deepEqual(config.budgets, { fast: 14000, reasoning: 24000, expert: 36000 });
 });
 
+test("default worker concurrency and workflow orchestration limits match raised defaults", () => {
+  const envKeys = [
+    "AGY_CONTROL_GLOBAL_CONCURRENCY",
+    "AGY_CONTROL_MAX_WORKFLOW_TASKS",
+    "AGY_CONTROL_MAX_WORKFLOW_PARALLEL",
+    "AGY_CONTROL_MAX_WORKFLOW_DEPTH",
+    "AGY_CONTROL_TIMEOUT",
+    "AGY_CONTROL_MAX_TIMEOUT"
+  ] as const;
+  const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  for (const key of envKeys) delete process.env[key];
+  try {
+    const config = loadConfig();
+    assert.equal(config.globalConcurrency, 12);
+    assert.deepEqual(config.concurrency, { fast: 8, reasoning: 4, expert: 4 });
+    assert.equal(config.orchestrationMaxTasks, 128);
+    assert.equal(config.orchestrationMaxParallel, 16);
+    assert.equal(config.orchestrationMaxDepth, 8);
+    assert.equal(config.defaultTimeoutSeconds, 900);
+    assert.equal(config.maxTimeoutSeconds, 3600);
+    assert.deepEqual(config.contextBudgets, { fast: 3600, reasoning: 9600, expert: 14400 });
+  } finally {
+    for (const key of envKeys) {
+      const value = previous[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("budget environment overrides persistently raise AGY tier defaults", () => {
   const previous = {
     fast: process.env.AGY_CONTROL_FAST_BUDGET,

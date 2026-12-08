@@ -5,9 +5,12 @@ import time
 import re
 import json
 import stat
+import shutil
 import socket
 import sqlite3
 import struct
+import tempfile
+import zlib
 import hashlib
 import datetime
 import logging
@@ -15,6 +18,8 @@ import subprocess
 import urllib.request
 import urllib.error
 import collections
+import random
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 LOG_PATH = "/home/aesc/.local/share/PrismLauncher/instances/Fabulously Optimized/minecraft/logs/latest.log"
 ACTIVE_INSTANCE = "Fabulously Optimized"
@@ -79,22 +84,31 @@ def _load_local_secret(env_var: str, env_file: str, file_key: str) -> str:
     return "not-needed"
 
 FAST_BRIDGE_ENDPOINTS = [
-    ("https://agy.hh18.dpdns.org/v1/chat/completions", "gemini-4-hydrogen-low", _load_local_secret("AGY_GATEWAY_API_KEY", ".hermes/.env", "AGY_ROTATOR_API_KEY")),
-    ("http://127.0.0.1:2048/v1/chat/completions", "gemini-4-hydrogen-low", _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY")),
-    ("https://agy.hh18.dpdns.org/v1/chat/completions", "gemini-4-hydrogen-high", _load_local_secret("AGY_GATEWAY_API_KEY", ".hermes/.env", "AGY_ROTATOR_API_KEY")),
-    ("http://127.0.0.1:2048/v1/chat/completions", "gemini-4-hydrogen-high", _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY")),
-    ("https://agy.hh18.dpdns.org/v1/chat/completions", "gemini-4-neon-high", _load_local_secret("AGY_GATEWAY_API_KEY", ".hermes/.env", "AGY_ROTATOR_API_KEY")),
-    ("http://127.0.0.1:2048/v1/chat/completions", "gemini-4-neon-high", _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY")),
-    ("https://agy.hh18.dpdns.org/v1/chat/completions", "gemini-3.8-flash-high", _load_local_secret("AGY_GATEWAY_API_KEY", ".hermes/.env", "AGY_ROTATOR_API_KEY")),
-    ("http://127.0.0.1:2048/v1/chat/completions", "gemini-3.8-flash-high", _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY")),
+    ("https://aistudio.hh18.dpdns.org/v1/chat/completions", "gemini-4-hydrogen-low", _load_local_secret("AISTUDIO2API_API_KEY", ".hermes/.env", "AISTUDIO2API_API_KEY")),
+    ("https://aistudio.hh18.dpdns.org/v1/chat/completions", "gemini-4-neon-low", _load_local_secret("AISTUDIO2API_API_KEY", ".hermes/.env", "AISTUDIO2API_API_KEY")),
+    ("http://127.0.0.1:8007/v1/chat/completions", "gemini-4-hydrogen-medium", _load_local_secret("GEMINI_WEB2API_API_KEY", ".hermes/.env", "GEMINI_WEB2API_API_KEY")),
 ]
+
+DEFAULT_RESPONDER_LOG_PATH = "/home/aesc/.local/share/mc_chat_responder.log"
+
+
+def _resolve_responder_log_path(env=None) -> str:
+    source = os.environ if env is None else env
+    override = str(source.get("MC_CHAT_RESPONDER_LOG", "") or "").strip()
+    return override or DEFAULT_RESPONDER_LOG_PATH
+
+
+RESPONDER_LOG_PATH = _resolve_responder_log_path()
+_log_parent = os.path.dirname(os.path.abspath(RESPONDER_LOG_PATH))
+if _log_parent:
+    os.makedirs(_log_parent, exist_ok=True)
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler("/home/aesc/.local/share/mc_chat_responder.log", mode="a")
+        logging.FileHandler(RESPONDER_LOG_PATH, mode="a")
     ]
 )
 logger = logging.getLogger("MCChatResponder")
@@ -290,7 +304,11 @@ def _content_tokens(text: str) -> set[str]:
     }
 
 CFUK_MEMORY_DIR = "/home/aesc/CFUK/archive/cfuk_memory"
-CFUK_MEMORY_DB = os.path.join(CFUK_MEMORY_DIR, "cfuk_memory.db")
+CFUK_MEMORY_DB = os.environ.get("CFUK_SHADOW_DB", "").strip() or os.path.join(CFUK_MEMORY_DIR, "cfuk_memory.db")
+CFUK_RETRIEVAL_DB = os.environ.get("CFUK_RETRIEVAL_DB", "").strip() or os.path.join(CFUK_MEMORY_DIR, "cfuk_retrieval.db")
+if __name__ == "__main__":
+    os.environ.setdefault("CFUK_SHADOW_DB", CFUK_MEMORY_DB)
+    os.environ.setdefault("CFUK_RETRIEVAL_DB", CFUK_RETRIEVAL_DB)
 INGAME_LIVE_JSONL = os.path.join(CFUK_MEMORY_DIR, "ingame_live.jsonl")
 _MEM_CONN = None
 
@@ -891,6 +909,22 @@ def _sender_in_other_side_conversation(sender: str, now: float) -> str:
     return best_partner
 
 
+_ROOM_GREETING_RE = re.compile(
+    r"^(?:(?:hi+|hey+|heya|hello+|yo+|yoyoy+|sup|wassup|o/|\\o|morning|gm|evening|howdy)(?:\s+(?:hi+|hey+|hello+|yo+|all|everyone|folks|guys|peeps|chat))?)[!?.~]*$",
+    re.IGNORECASE,
+)
+_LAST_ROOM_GREETING_REPLY_TS = 0.0
+
+_DEEP_BRAIN_QUERY_RE = re.compile(
+    r"(?:https?://|\b(?:where\s+is|who\s+built|who\s+made|what\s+happened|warp|coords|coordinates|wiki|forum|forums|discord|youtube|steam|podcast|look\s+up|search|news|weather|museum|spawn25|history|lore|archive|bluemap|map\s+of|seed)\b)",
+    re.IGNORECASE,
+)
+
+
+def _needs_deep_hermes_brain(message: str) -> bool:
+    return bool(_DEEP_BRAIN_QUERY_RE.search(message or ""))
+
+
 def should_respond(sender: str, msg: str, is_dm: bool) -> tuple[bool, str]:
     msg_clean = msg.strip()
     sp_clean = (sender or "").split("#")[0].strip().lower()
@@ -950,7 +984,13 @@ def should_respond(sender: str, msg: str, is_dm: bool) -> tuple[bool, str]:
     if now - last_us <= 75.0:
         return True, "active 1-on-1 conversation with us"
 
-    # Rule 7: Suppress unaddressed short acks/reactions/fragments when nobody was talking to us
+    # Rule 7: Open-room standalone greetings ("hello hello", "hi", "yo", "o/", "sup", "morning")
+    if _ROOM_GREETING_RE.match(msg_clean):
+        if now - _LAST_ROOM_GREETING_REPLY_TS >= 20.0:
+            return True, "room greeting"
+        return False, "room greeting cooldown"
+
+    # Rule 7b: Suppress unaddressed short acks/reactions/fragments when nobody was talking to us
     if _SHORT_ACK_OR_REACTION_RE.match(msg_clean) or EXPRESSION_PATTERN.match(msg_clean):
         return False, "unaddressed short reaction"
 
@@ -1117,6 +1157,181 @@ except Exception as _brain_err:
     cfuk_hermes_brain = None
     logger.warning(f"cfuk_hermes_brain unavailable, using fast-bridge fallback: {_brain_err}")
 
+try:
+    import cfuk_retrieval
+except Exception:
+    cfuk_retrieval = None
+
+_RETRIEVAL_BUDGET_S = 1.0
+_RETRIEVAL_EXECUTOR = None
+_RETRIEVAL_ALT_GUARD_SUBSTRINGS = ("miracle", "involker", "invo", "disguise")
+_RETRIEVAL_ALT_GUARD_RE = re.compile(r"(?<![a-z])alts?(?![a-z])", re.IGNORECASE)
+
+
+def _is_alt_guard_blocked(message: str, sender: str) -> bool:
+    """Respect the existing alt/Miracle_Involker isolation guard before retrieval."""
+    if ACTIVE_PERSONA == "alt":
+        return True
+    if cfuk_retrieval is not None and hasattr(cfuk_retrieval, "is_blocked_query_or_sender"):
+        try:
+            if cfuk_retrieval.is_blocked_query_or_sender(message, sender):
+                return True
+        except Exception:
+            pass
+    for raw in (message or "", sender or ""):
+        low = raw.lower()
+        if any(s in low for s in _RETRIEVAL_ALT_GUARD_SUBSTRINGS):
+            return True
+        if _RETRIEVAL_ALT_GUARD_RE.search(low):
+            return True
+    return False
+
+
+def _run_cfuk_retrieval_bounded(
+    message: str,
+    sender: str,
+    timeout_s: float = _RETRIEVAL_BUDGET_S,
+) -> dict | None:
+    """Invoke cfuk_retrieval.retrieve(message, sender) under a strict timeout with fallback."""
+    global _RETRIEVAL_EXECUTOR
+    if cfuk_retrieval is None or _is_alt_guard_blocked(message, sender):
+        return None
+    try:
+        if _RETRIEVAL_EXECUTOR is None:
+            _RETRIEVAL_EXECUTOR = ThreadPoolExecutor(
+                max_workers=2,
+                thread_name_prefix="cfuk-retr",
+            )
+        fut = _RETRIEVAL_EXECUTOR.submit(cfuk_retrieval.retrieve, message, sender)
+        try:
+            return fut.result(timeout=timeout_s)
+        except (FuturesTimeoutError, TimeoutError):
+            fut.cancel()
+            logger.warning(f"cfuk_retrieval timed out after {timeout_s:.2f}s; falling back")
+            return None
+    except Exception as exc:
+        logger.warning(f"cfuk_retrieval failed ({exc}); falling back to legacy behavior")
+        return None
+
+
+_PAST_REFERENCE_RE = re.compile(
+    r"(?:"
+    r"\bremember(?:ed|ing)?\b"
+    r"|\bwhen\s+(?:did|was|were)\b"
+    r"|\bwho\s+(?:was|were|built|made|won)\b"
+    r"|\bwhat\s+happened\b"
+    r"|\bdid\s+(?:anyone|anybody|someone|we|you|u|they)\b"
+    r"|\bback\s+in\b"
+    r"|\bused\s+to\b"
+    r"|\bhistory\b"
+    r"|\bever\b"
+    r"|\bhow\s+long\s+ago\b"
+    r"|\b(?:years?|months?|weeks?|days?|long)\s+ago\b"
+    r"|\b(?:last\s+year|last\s+time|that\s+time)\b"
+    r"|\b20[0-2]\d\b"
+    r"|\b\d{4}-\d{2}-\d{2}\b"
+    r"|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
+    r"|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:\d{1,2}|\d{4})\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_past_reference_message(message: str) -> bool:
+    """Return True if the chat message asks about or references past CFUK history/events."""
+    return bool(message and _PAST_REFERENCE_RE.search(message))
+
+
+def _format_retrieval_guidance(retrieval_result: dict | None, message: str = "") -> str:
+    """Format gated event cards (<=2), conditional hits (<=3, <=160 chars), and voice examples."""
+    if not retrieval_result or retrieval_result.get("guard_blocked"):
+        return ""
+    sections: list[str] = []
+
+    cards = (retrieval_result.get("event_cards") or [])[:2]
+    has_event_cards = False
+    if cards:
+        card_lines: list[str] = []
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            name = re.sub(r"\s+", " ", str(card.get("name") or "")).strip()
+            if not name:
+                continue
+            ds = str(card.get("date_start") or "").strip()[:10]
+            de = str(card.get("date_end") or "").strip()[:10]
+            date_label = f"{ds}..{de}" if (ds and de and ds != de) else (ds or de or "unknown")
+            summary = re.sub(r"\s+", " ", str(card.get("summary") or "")).strip()
+            parts = [f"- {name} ({date_label}): {summary}" if summary else f"- {name} ({date_label})"]
+            try:
+                conf = float(card.get("confidence") or 0.0)
+            except (TypeError, ValueError):
+                conf = 0.0
+            outcome = re.sub(r"\s+", " ", str(card.get("outcome") or "")).strip()
+            if outcome and conf >= 0.6:
+                parts.append(f"Outcome: {outcome}")
+
+            # At most 1 verbatim validated quote (prefer pre-validated quotes, else validate defensively)
+            vquotes = card.get("validated_quotes")
+            if vquotes is None and cfuk_retrieval is not None and hasattr(cfuk_retrieval, "validate_event_card_quotes"):
+                try:
+                    vquotes = cfuk_retrieval.validate_event_card_quotes(card)
+                except Exception:
+                    vquotes = []
+            if isinstance(vquotes, list) and vquotes:
+                q0 = vquotes[0]
+                if isinstance(q0, dict):
+                    qtext = re.sub(r"\s+", " ", str(q0.get("quote") or q0.get("text") or "")).strip()
+                    qauth = re.sub(r"\s+", " ", str(q0.get("author") or "")).strip()
+                    if qtext:
+                        qprefix = f"<{qauth}> " if qauth else ""
+                        parts.append(f'Quote: {qprefix}"{qtext}"')
+            card_lines.append(" | ".join(parts))
+        if card_lines:
+            has_event_cards = True
+            sections.append("Event cards (reference):\n" + "\n".join(card_lines))
+
+    query_msg = message if message else str(retrieval_result.get("query") or "")
+    hits = (retrieval_result.get("hits") or [])[:3]
+    if hits and (has_event_cards or _is_past_reference_message(query_msg)):
+        hit_lines: list[str] = []
+        for h in hits:
+            if not isinstance(h, dict):
+                continue
+            snip = re.sub(r"\s+", " ", str(h.get("snippet") or "")).strip()[:160]
+            if not snip:
+                continue
+            ts_d = str(h.get("ts") or h.get("ts_iso") or "").strip()[:10]
+            ch = str(h.get("channel") or "").strip()
+            auth = str(h.get("author") or "").strip()
+            meta = f"[{ts_d} {ch}]" if ts_d else (f"[{ch}]" if ch else "")
+            who = f"<{auth}> " if auth else ""
+            hit_lines.append(f"- {meta} {who}{snip}".strip())
+        if hit_lines:
+            sections.append("Retrieved archive hits:\n" + "\n".join(hit_lines))
+
+    voices = retrieval_result.get("voice_examples") or []
+    if voices:
+        voice_lines: list[str] = []
+        for ex in voices[:5]:
+            if not isinstance(ex, dict):
+                continue
+            trig = re.sub(r"\s+", " ", str(ex.get("trigger") or "")).strip()[:120]
+            rep = re.sub(r"\s+", " ", str(ex.get("reply") or "")).strip()[:120]
+            if trig and rep:
+                voice_lines.append(f"- {trig} -> {rep}")
+        if voice_lines:
+            sections.append("Roshrak voice examples (style only):\n" + "\n".join(voice_lines))
+
+    if not sections:
+        return ""
+    return (
+        "Retrieved CFUK context (use only if relevant; if unsure say you do not remember; "
+        "still obey strict alt isolation, no in-game commands, and never admit being an AI):\n"
+        + "\n".join(sections)
+        + "\n\n"
+    )
+
 _HERMES_BRAIN_CLIENTS = {}
 
 
@@ -1201,8 +1416,21 @@ def query_gemini_brain(sender: str, message: str, is_dm: bool = False, reason: s
         )
     )
 
-    # 2. Primary real-time Hermes Agent session (full CFUK archive + media + live internet tools)
-    hermes_client = get_hermes_brain_client(active_sys_prompt)
+    # 1b. Only run CFUK archive retrieval + deep Hermes brain when the message actually asks for lore/search/warps/info.
+    # Casual chat & banter go straight to direct gemini-4-hydrogen-low (~3-4s) instead of the slow multi-tool agent loop (~13s).
+    use_deep_brain = _needs_deep_hermes_brain(message)
+    retrieval_guidance = ""
+    if use_deep_brain:
+        retrieval_result = _run_cfuk_retrieval_bounded(message, clean_sender, timeout_s=_RETRIEVAL_BUDGET_S)
+        if retrieval_result is not None:
+            try:
+                retrieval_guidance = _format_retrieval_guidance(retrieval_result, message)
+            except Exception as exc:
+                logger.warning(f"cfuk_retrieval formatting failed ({exc}); falling back")
+                retrieval_guidance = ""
+
+    # 2. Deep Hermes Agent session ONLY for archive/lore/web-search queries
+    hermes_client = get_hermes_brain_client(active_sys_prompt) if use_deep_brain else None
     if hermes_client is not None:
         rejected_hermes = ""
         for h_attempt in range(2):
@@ -1211,7 +1439,7 @@ def query_gemini_brain(sender: str, message: str, is_dm: bool = False, reason: s
                 if recent_own else ""
             )
             extra_guidance = (
-                f"{addressee_rule}{recent_line}{avoid_hint}"
+                f"{addressee_rule}{retrieval_guidance}{recent_line}{avoid_hint}"
                 f"Sender metadata: clean={clean_sender}, nick={nick}, Broonie/Boss={is_broonie_user}, Owner={is_owner_user}.\n"
                 f"Reply cleanly in plain ASCII chat text (no '<{ACTIVE_USER}>' prefix, NO 'fr'/'ngl'/'tbh'). "
                 f"For any question about CFUK lore, history, players, Discord, forums, news, Steam, podcasts, YouTube, or builds, "
@@ -1250,13 +1478,19 @@ def query_gemini_brain(sender: str, message: str, is_dm: bool = False, reason: s
                 logger.warning(f"Hermes brain query failed, falling back to fast endpoints: {exc}")
                 break
 
-    # 3. Direct proxy fallback if Hermes session is unavailable
-    mem_hits = recall_cfuk_memory_snippets(message, limit=3)
-    mem_hint = ""
-    if mem_hits:
-        mem_hint = "Relevant CFUK memory hits:\n" + "\n".join(f"- {h}" for h in mem_hits) + "\n\n"
+    # 3. Fast direct proxy path (primary for casual chat; fallback for deep queries)
+    if retrieval_guidance:
+        mem_hint = retrieval_guidance
+    elif use_deep_brain:
+        mem_hits = recall_cfuk_memory_snippets(message, limit=3)
+        mem_hint = ""
+        if mem_hits:
+            mem_hint = "Relevant CFUK memory hits:\n" + "\n".join(f"- {h}" for h in mem_hits) + "\n\n"
+    else:
+        mem_hint = ""
 
     base_user_context = (
+        f"{addressee_rule}"
         f"Recent server chat transcript (oldest to newest):\n{chat_transcript}\n\n"
         f"{mem_hint}"
         f"Your recent replies (STRICTLY FORBIDDEN to repeat, reuse, or paraphrase any of these, and do NOT re-ask questions already asked here):\n{recent_own_str}\n\n"
@@ -1283,10 +1517,15 @@ def query_gemini_brain(sender: str, message: str, is_dm: bool = False, reason: s
                     {"role": "system", "content": active_sys_prompt},
                     {"role": "user", "content": user_context}
                 ],
-                "max_tokens": 2048,
-                "temperature": 0.65 if attempt == 0 else 0.85
+                "max_tokens": 512,
+                "reasoning_effort": "low",
+                "temperature": 0.65 if attempt == 0 else 0.85,
+                "stream": True,
             }
-            headers = {"Content-Type": "application/json"}
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": "curl/8.0",
+            }
             if api_key and api_key != "not-needed":
                 headers["Authorization"] = f"Bearer {api_key}"
             req = urllib.request.Request(
@@ -1296,8 +1535,26 @@ def query_gemini_brain(sender: str, message: str, is_dm: bool = False, reason: s
             )
             try:
                 with urllib.request.urlopen(req, timeout=20) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    ans = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                    if raw_body.lstrip().startswith("data:") or "\ndata:" in raw_body:
+                        chunks = []
+                        for ln in raw_body.splitlines():
+                            if not ln.startswith("data:"):
+                                continue
+                            b = ln[5:].strip()
+                            if not b or b == "[DONE]":
+                                continue
+                            try:
+                                j = json.loads(b)
+                                delta = (j.get("choices") or [{}])[0].get("delta") or {}
+                                if delta.get("content"):
+                                    chunks.append(str(delta["content"]))
+                            except Exception:
+                                continue
+                        ans = "".join(chunks).strip()
+                    else:
+                        data = json.loads(raw_body)
+                        ans = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
                     if not ans:
                         continue
                     if ans.upper() == "IGNORE":
@@ -1565,16 +1822,28 @@ def _compositor_windows(context):
         if not isinstance(clients,list) or not isinstance(active,dict):
             raise InputRefused('malformed Hyprland windows response')
         active_addr = (active.get('address') or '').lower()
-        return [
-            {
+        rows = []
+        for row in clients:
+            if not isinstance(row, dict):
+                continue
+            item = {
                 'id': row.get('address'),
                 'app_id': row.get('class') or row.get('initialClass') or '',
                 'pid': row.get('pid'),
                 'title': row.get('title') or '',
                 'is_focused': bool(active_addr) and (row.get('address') or '').lower() == active_addr,
             }
-            for row in clients if isinstance(row, dict)
-        ]
+            at = row.get('at')
+            size = row.get('size')
+            if isinstance(at, list) and len(at) == 2 and isinstance(size, list) and len(size) == 2:
+                try:
+                    w, h = int(size[0]), int(size[1])
+                    if w > 0 and h > 0:
+                        item['rect'] = {'x': int(at[0]), 'y': int(at[1]), 'width': w, 'height': h}
+                except (TypeError, ValueError):
+                    pass
+            rows.append(item)
+        return rows
     tree = json.loads(_ipc_command(['swaymsg','-r','-t','get_tree'],env))
     if not isinstance(tree,dict):
         raise InputRefused('malformed Sway tree response')
@@ -1586,8 +1855,18 @@ def _compositor_windows(context):
         if not isinstance(properties,dict):
             raise InputRefused('malformed Sway window properties')
         if node.get('app_id') or properties.get('class'):
-            result.append({'id':node.get('id'),'app_id':node.get('app_id') or properties.get('class'),
-                           'pid':node.get('pid'),'is_focused':node.get('focused',False)})
+            entry = {'id':node.get('id'),'app_id':node.get('app_id') or properties.get('class'),
+                     'pid':node.get('pid'),'title':node.get('name') or '',
+                     'is_focused':node.get('focused',False)}
+            rect = node.get('rect')
+            if isinstance(rect, dict):
+                try:
+                    w, h = int(rect.get('width', 0)), int(rect.get('height', 0))
+                    if w > 0 and h > 0:
+                        entry['rect'] = {'x': int(rect.get('x', 0)), 'y': int(rect.get('y', 0)), 'width': w, 'height': h}
+                except (TypeError, ValueError):
+                    pass
+            result.append(entry)
         for key in ('nodes','floating_nodes'):
             children = node.get(key,[])
             if not isinstance(children,list):
@@ -1668,7 +1947,776 @@ def _fresh_focused_target(context, target):
     focused = [row for row in rows if row.get('is_focused') is True]
     if _window_identity(actual) != _window_identity(target) or len(focused) != 1 or _window_identity(focused[0]) != _window_identity(target):
         raise InputRefused('Minecraft focus changed or could not be confirmed')
+    if isinstance(target, dict) and isinstance(actual.get('rect'), dict):
+        rect = actual['rect']
+        if rect.get('width', 0) > 0 and rect.get('height', 0) > 0:
+            target['rect'] = rect
     return fresh
+
+
+FOCUS_SETTLE_DELAY_S = 0.7
+UINPUT_DEVICE_SETTLE_MS = 700
+CHAT_OPEN_SETTLE_DELAY_S = 0.3
+CHAT_OPEN_DARK_RETRY_DELAY_S = 0.35
+CHAT_DELIVERY_TIMEOUT_S = 5.0
+CHAT_DELIVERY_POLL_S = 0.15
+SEND_FAILURE_LIMIT = 2
+SEND_PAUSE_DURATION_S = 600.0
+CU_DESKTOP_BIN = "/home/aesc/computer-use/bin/cu-desktop"
+
+_CONSECUTIVE_SEND_FAILURES = 0
+_SEND_PAUSED_UNTIL = 0.0
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+_NON_CHAT_EXPLICIT_PATTERNS = (
+    ("social_interactions", re.compile(r"\b(?:social\s+interactions|player\s+reporting|hide\s+messages|show\s+messages)\b", re.I)),
+    ("xaero_waypoints", re.compile(r"\b(?:add\s+waypoint|edit\s+waypoint|new\s+waypoint|waypoint\s+manager|teleport\s*\(\s*t\s*\)|xaero(?:'s)?\s+(?:world\s+map|minimap|waypoint))\b", re.I)),
+    ("xaero_waypoints", re.compile(r"(?<!/warp\s)\bwaypoints\b", re.I)),
+    ("xaero_world_map", re.compile(r"\bworld\s+map\b", re.I)),
+    ("game_menu", re.compile(r"\b(?:game\s+menu|back\s+to\s+game|save\s+and\s+quit|open\s+to\s+lan|give\s+feedback|report\s+bugs|mod\s+menu)\b", re.I)),
+    ("disconnected", re.compile(r"\b(?:connection\s+lost|disconnected\b|failed\s+to\s+connect|back\s+to\s+server\s+list|back\s+to\s+title|connecting\s+to\s+the\s+server|loading\s+terrain)\b", re.I)),
+    ("title_screen", re.compile(r"\b(?:play\s+multiplayer|direct\s+connection|add\s+server|join\s+server|quit\s+game|minecraft\s+realms)\b", re.I)),
+    ("death_screen", re.compile(r"\b(?:you\s+died|spectate\s+world)\b", re.I)),
+    ("options_screen", re.compile(r"\b(?:video\s+settings|key\s+binds|music\s*&\s*sounds|resource\s+packs|shader\s+packs|chat\s+settings|accessibility\s+settings|mouse\s+settings|skin\s+customization)\b", re.I)),
+    ("container_or_inventory", re.compile(r"\b(?:edit\s+sign\s+message|repair\s*&\s*name|large\s+chest|ender\s+chest|shulker\s+box|blast\s+furnace|brewing\s+stand|recipe\s+book|survival\s+inventory)\b", re.I)),
+)
+
+_NON_CHAT_STANDALONE_LINE_RE = re.compile(
+    r"^\s*(inventory|crafting|chest|furnace|advancements|statistics|pause|options|disconnect|waypoints|multiplayer|singleplayer)\s*$",
+    re.I,
+)
+
+_CHAT_LOG_LINE_PREFIX_RE = re.compile(
+    r"^\s*(?:<[A-Za-z0-9_#]+>|\[[^\]]+\s*->\s*me\]|[>*]\s+|\S+\s+has\s+made\s+the\s+advancement\b)",
+    re.I,
+)
+
+
+def reset_send_health():
+    global _CONSECUTIVE_SEND_FAILURES, _SEND_PAUSED_UNTIL
+    _CONSECUTIVE_SEND_FAILURES = 0
+    _SEND_PAUSED_UNTIL = 0.0
+
+
+def is_sending_paused(now: float | None = None) -> tuple[bool, float]:
+    global _CONSECUTIVE_SEND_FAILURES, _SEND_PAUSED_UNTIL
+    if _SEND_PAUSED_UNTIL <= 0.0:
+        return False, 0.0
+    ts = time.monotonic() if now is None else now
+    remaining = _SEND_PAUSED_UNTIL - ts
+    if remaining > 0.0:
+        return True, remaining
+    _SEND_PAUSED_UNTIL = 0.0
+    _CONSECUTIVE_SEND_FAILURES = 0
+    return False, 0.0
+
+
+def _record_send_success():
+    global _CONSECUTIVE_SEND_FAILURES, _SEND_PAUSED_UNTIL
+    _CONSECUTIVE_SEND_FAILURES = 0
+    _SEND_PAUSED_UNTIL = 0.0
+
+
+def _record_send_failure(reason: str, now: float | None = None) -> int:
+    global _CONSECUTIVE_SEND_FAILURES, _SEND_PAUSED_UNTIL
+    ts = time.monotonic() if now is None else now
+    _CONSECUTIVE_SEND_FAILURES += 1
+    if _CONSECUTIVE_SEND_FAILURES >= SEND_FAILURE_LIMIT:
+        _SEND_PAUSED_UNTIL = ts + SEND_PAUSE_DURATION_S
+        logger.warning(
+            "Pausing Minecraft chat sending for %d minutes (%.0fs) after %d consecutive send failures (last: %s)",
+            int(round(SEND_PAUSE_DURATION_S / 60.0)),
+            SEND_PAUSE_DURATION_S,
+            _CONSECUTIVE_SEND_FAILURES,
+            reason,
+        )
+    else:
+        logger.warning(
+            "Minecraft chat send failure %d/%d (%s)",
+            _CONSECUTIVE_SEND_FAILURES,
+            SEND_FAILURE_LIMIT,
+            reason,
+        )
+    return _CONSECUTIVE_SEND_FAILURES
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_stdlib(raw: bytes) -> tuple[int, int, bytes] | None:
+    if len(raw) < 33 or raw[:8] != _PNG_SIGNATURE:
+        return None
+    pos = 8
+    width = height = bit_depth = color_type = interlace = 0
+    idat_parts: list[bytes] = []
+    while pos + 8 <= len(raw):
+        length = struct.unpack_from(">I", raw, pos)[0]
+        ctype = raw[pos + 4 : pos + 8]
+        cdata = raw[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR" and len(cdata) >= 13:
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", cdata[:13])
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+    if width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0:
+        return None
+    bpp = {0: 1, 2: 3, 4: 2, 6: 4}.get(color_type)
+    if bpp is None or not idat_parts:
+        return None
+    try:
+        decompressed = zlib.decompress(b"".join(idat_parts))
+    except zlib.error:
+        return None
+    stride = width * bpp
+    if len(decompressed) < height * (1 + stride):
+        return None
+    prev = bytearray(stride)
+    rgb = bytearray(width * height * 3)
+    off = 0
+    dst = 0
+    for _ in range(height):
+        ftype = decompressed[off]
+        row_in = decompressed[off + 1 : off + 1 + stride]
+        off += 1 + stride
+        if ftype == 0:
+            cur = bytearray(row_in)
+        elif ftype == 1:
+            cur = bytearray(row_in)
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif ftype == 2:
+            cur = bytearray((row_in[i] + prev[i]) & 0xFF for i in range(stride))
+        elif ftype == 3:
+            cur = bytearray(stride)
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (row_in[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            cur = bytearray(stride)
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (row_in[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        else:
+            return None
+        if color_type == 2:
+            rgb[dst : dst + width * 3] = cur
+            dst += width * 3
+        elif color_type == 6:
+            for x in range(0, stride, 4):
+                rgb[dst] = cur[x]
+                rgb[dst + 1] = cur[x + 1]
+                rgb[dst + 2] = cur[x + 2]
+                dst += 3
+        elif color_type == 0:
+            for g in cur:
+                rgb[dst] = g
+                rgb[dst + 1] = g
+                rgb[dst + 2] = g
+                dst += 3
+        elif color_type == 4:
+            for x in range(0, stride, 2):
+                g = cur[x]
+                rgb[dst] = g
+                rgb[dst + 1] = g
+                rgb[dst + 2] = g
+                dst += 3
+        prev = cur
+    return width, height, bytes(rgb)
+
+
+def _decode_ppm_p6(raw: bytes) -> tuple[int, int, bytes] | None:
+    if not raw.startswith(b"P6"):
+        return None
+    idx = 2
+    n = len(raw)
+    tokens: list[bytes] = []
+    while len(tokens) < 3 and idx < n:
+        while idx < n and raw[idx] in b" \t\r\n":
+            idx += 1
+        if idx < n and raw[idx] == ord("#"):
+            while idx < n and raw[idx] != ord("\n"):
+                idx += 1
+            continue
+        start = idx
+        while idx < n and raw[idx] not in b" \t\r\n#":
+            idx += 1
+        if idx > start:
+            tokens.append(raw[start:idx])
+    if len(tokens) != 3 or idx >= n:
+        return None
+    try:
+        width, height, maxval = int(tokens[0]), int(tokens[1]), int(tokens[2])
+    except ValueError:
+        return None
+    if width <= 0 or height <= 0 or maxval != 255:
+        return None
+    if raw[idx] in b" \t\r\n":
+        idx += 1
+    needed = width * height * 3
+    if len(raw) - idx < needed:
+        return None
+    return width, height, raw[idx : idx + needed]
+
+
+def _load_rgb_image(path: str) -> tuple[int, int, bytes] | None:
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    if raw.startswith(b"P6"):
+        return _decode_ppm_p6(raw)
+    if len(raw) >= 24 and raw[:8] == _PNG_SIGNATURE:
+        try:
+            w, h = struct.unpack(">II", raw[16:24])
+        except struct.error:
+            return None
+        if w * h > 250_000:
+            ffmpeg = shutil.which("ffmpeg")
+            if ffmpeg:
+                try:
+                    proc = subprocess.run(
+                        [ffmpeg, "-v", "error", "-i", path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                        capture_output=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and len(proc.stdout) == w * h * 3:
+                        return w, h, proc.stdout
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        return _decode_png_stdlib(raw)
+    return None
+
+
+DEFAULT_TESSERACT_FALLBACK = "/home/aesc/.local/bin/tesseract"
+DEFAULT_SEND_DEBUG_DIR = os.path.expanduser("~/.local/state/mc_chat_responder/debug")
+SEND_DEBUG_DIR = os.environ.get("MC_CHAT_RESPONDER_DEBUG_DIR", "").strip() or DEFAULT_SEND_DEBUG_DIR
+SEND_DEBUG_KEEP = 10
+_SEND_DEBUG_SEQ = 0
+
+
+def _find_tesseract_bin() -> str | None:
+    tess = shutil.which("tesseract")
+    if not tess and DEFAULT_TESSERACT_FALLBACK and os.path.isfile(DEFAULT_TESSERACT_FALLBACK):
+        tess = DEFAULT_TESSERACT_FALLBACK
+    return tess
+
+
+def _active_compositor_capture_tool(compositor_kind: str | None = None) -> tuple[str, str]:
+    """Return (compositor_label, capture_tool_binary) for the active graphical session."""
+    kind = (compositor_kind or "").strip().lower()
+    if not kind:
+        try:
+            ctx = resolve_action_session()
+            kind = str(ctx.get("kind") or "").strip().lower()
+        except Exception:
+            desktop = [
+                part.strip().lower()
+                for part in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
+                if part.strip()
+            ]
+            for cand in ("niri", "sway", "umbriel", "hyprland"):
+                if cand in desktop:
+                    kind = cand
+                    break
+            if not kind and any(part in ("kde", "plasma") for part in desktop):
+                kind = "kde"
+    if kind == "niri":
+        return "niri", "niri"
+    if kind == "kde":
+        return "kde", "spectacle"
+    return (kind or "wayland"), "grim"
+
+
+def check_startup_capture_tools(compositor_kind: str | None = None) -> list[str]:
+    """Log a clear startup warning if tesseract or the active compositor's capture tool is missing."""
+    missing: list[str] = []
+    if not _find_tesseract_bin():
+        missing.append("tesseract")
+    comp_label, capture_tool = _active_compositor_capture_tool(compositor_kind)
+    if not shutil.which(capture_tool):
+        missing.append(capture_tool)
+    if missing:
+        logger.warning(
+            "Missing chat-verification tool(s) for %s: %s — chat sending will refuse (fail closed) until available",
+            comp_label,
+            ", ".join(missing),
+        )
+    return missing
+
+
+def _run_local_ocr(image_path: str, timeout: float = 6.0) -> str:
+    tess = _find_tesseract_bin()
+    if not tess or not image_path or not os.path.isfile(image_path):
+        return ""
+    for extra in ([], ["--psm", "11"]):
+        try:
+            proc = subprocess.run(
+                [tess, image_path, "stdout", *extra],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+    return ""
+
+
+def _capture_mc_window_screenshot(context, target, out_path: str, want_ocr: bool = True) -> dict:
+    env = dict(context.get("env") or os.environ)
+    kind = context.get("kind", "")
+    rect = target.get("rect") if isinstance(target, dict) else None
+    backend = ""
+    last_error = "no screenshot backend succeeded"
+
+    # 1. Niri native window capture
+    if kind == "niri" and isinstance(target, dict) and target.get("id") is not None:
+        niri_bin = shutil.which("niri")
+        if niri_bin:
+            try:
+                if os.path.exists(out_path):
+                    os.unlink(out_path)
+                proc = subprocess.run(
+                    [niri_bin, "msg", "action", "screenshot-window", "--id", str(target["id"]), "--path", out_path],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    deadline = time.monotonic() + 1.5
+                    while time.monotonic() < deadline:
+                        if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                            backend = "niri"
+                            break
+                        time.sleep(0.05)
+                if not backend:
+                    last_error = (proc.stderr or proc.stdout or "niri screenshot-window failed").strip()
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                last_error = str(exc)
+
+    # 2. Exact window geometry via grim (works on any output, including Sway main output)
+    if not backend and isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
+        grim_bin = shutil.which("grim")
+        if grim_bin:
+            geom = f"{int(rect['x'])},{int(rect['y'])} {int(rect['width'])}x{int(rect['height'])}"
+            try:
+                if os.path.exists(out_path):
+                    os.unlink(out_path)
+                proc = subprocess.run(
+                    [grim_bin, "-g", geom, out_path],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                    backend = "grim"
+                else:
+                    last_error = (proc.stderr or proc.stdout or f"grim exit {proc.returncode}").strip()
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                last_error = str(exc)
+
+    if backend:
+        ocr_text = _run_local_ocr(out_path) if want_ocr else ""
+        return {"ok": True, "path": out_path, "ocr_text": ocr_text, "backend": backend, "error": ""}
+
+    # 3. Existing cu desktop screenshot/OCR route fallback
+    if os.path.isfile(CU_DESKTOP_BIN):
+        cmd = [sys.executable, CU_DESKTOP_BIN, "screenshot", out_path, "--window", "focused"]
+        if want_ocr:
+            cmd.append("--ocr")
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            payload = {}
+            try:
+                payload = json.loads(proc.stdout or "{}")
+            except json.JSONDecodeError:
+                payload = {}
+            if proc.returncode == 0 and payload.get("ok") and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                ocr_text = str(payload.get("ocr_text") or "")
+                if want_ocr and not ocr_text:
+                    ocr_text = _run_local_ocr(out_path)
+                return {
+                    "ok": True,
+                    "path": out_path,
+                    "ocr_text": ocr_text,
+                    "backend": str(payload.get("backend") or "cu-desktop"),
+                    "error": "",
+                }
+            last_error = str(payload.get("error") or proc.stderr or proc.stdout or f"cu-desktop exit {proc.returncode}").strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            last_error = str(exc)
+
+    return {"ok": False, "path": None, "ocr_text": "", "backend": "", "error": last_error}
+
+
+def _row_segment_luma(buf: bytes, width: int, y: int, x0: int, x1: int, step: int = 2) -> float:
+    base = y * width * 3
+    tot = 0
+    cnt = 0
+    for x in range(x0, x1, step):
+        idx = base + x * 3
+        tot += buf[idx] + buf[idx + 1] + buf[idx + 2]
+        cnt += 1
+    return (tot / (3.0 * cnt)) if cnt else 0.0
+
+
+def _region_mean_luma(buf: bytes, width: int, y0: int, y1: int, x0: int, x1: int, y_step: int = 4, x_step: int = 4) -> float:
+    tot = 0.0
+    cnt = 0
+    for y in range(y0, y1, max(1, y_step)):
+        tot += _row_segment_luma(buf, width, y, x0, x1, step=max(1, x_step))
+        cnt += 1
+    return (tot / cnt) if cnt else 0.0
+
+
+def _read_instance_gui_scale() -> int | None:
+    try:
+        mc_dir = os.path.dirname(os.path.dirname(LOG_PATH))
+        opts_path = os.path.join(mc_dir, "options.txt")
+        if not os.path.isfile(opts_path):
+            return None
+        with open(opts_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("guiScale:"):
+                    val = int(line.split(":", 1)[1].strip())
+                    if 1 <= val <= 6:
+                        return val
+                    return None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def detect_non_chat_screen(
+    ocr_text: str = "",
+    before_image: tuple[int, int, bytes] | None = None,
+    after_image: tuple[int, int, bytes] | None = None,
+) -> str | None:
+    """Detect non-chat Minecraft/mod screens from local OCR text and/or full-screen modal dimming."""
+    raw_lines = [ln.strip() for ln in (ocr_text or "").splitlines() if ln.strip()]
+    ui_lines = [ln for ln in raw_lines if not _CHAT_LOG_LINE_PREFIX_RE.match(ln)]
+    joined = "\n".join(ui_lines)
+
+    if joined:
+        for screen_name, pat in _NON_CHAT_EXPLICIT_PATTERNS:
+            if pat.search(joined):
+                return screen_name
+        for ln in ui_lines:
+            m_stand = _NON_CHAT_STANDALONE_LINE_RE.match(ln)
+            if m_stand:
+                return f"ui_screen:{m_stand.group(1).lower()}"
+        low = joined.lower()
+        if re.search(r"\bsingleplayer\b", low) and re.search(r"\bmultiplayer\b", low):
+            return "title_screen"
+        if re.search(r"\brespawn\b", low) and re.search(r"\b(?:title\s+screen|score)\b", low):
+            return "death_screen"
+        if re.search(r"\bteleport\b", low) and re.search(r"\b(?:sets|disabled|delete|options|transfer|add|edit|done)\b", low):
+            return "xaero_waypoints"
+        if re.search(r"\boptions\b", low) and re.search(r"\bdone\b", low) and re.search(r"\b(?:controls|fov|language|credits)\b", low):
+            return "options_screen"
+        if re.search(r"\bcrafting\b", low) and re.search(r"\b(?:inventory|armor|recipe|shield)\b", low):
+            return "container_or_inventory"
+        if re.search(r"\bdisconnect\b", low) and re.search(r"\b(?:options|advancements|statistics|back\s+to\s+game)\b", low):
+            return "game_menu"
+
+    # Visual check: ChatScreen never dims the upper/middle viewport or bottom margin,
+    # whereas Pause/Social/Waypoints/Inventory modals apply a full-screen dark backdrop.
+    if before_image is not None and after_image is not None:
+        bw, bh, bbuf = before_image
+        aw, ah, abuf = after_image
+        if bw == aw and bh == ah and bw >= 160 and bh >= 100 and len(bbuf) >= bw * bh * 3 and len(abuf) >= aw * ah * 3:
+            y0, y1 = int(bh * 0.12), int(bh * 0.60)
+            x0, x1 = int(bw * 0.20), int(bw * 0.80)
+            b_mid = _region_mean_luma(bbuf, bw, y0, y1, x0, x1)
+            a_mid = _region_mean_luma(abuf, aw, y0, y1, x0, x1)
+            b_bot = _region_mean_luma(bbuf, bw, bh - 3, bh, int(bw * 0.05), int(bw * 0.95), y_step=1, x_step=8)
+            a_bot = _region_mean_luma(abuf, aw, ah - 3, ah, int(aw * 0.05), int(aw * 0.95), y_step=1, x_step=8)
+            if b_mid >= 25.0 and (a_mid / b_mid) <= 0.58 and (b_bot < 10.0 or (a_bot / max(1.0, b_bot)) <= 0.65):
+                return "full_screen_modal_dimmed"
+
+    return None
+
+
+def _count_chat_cursor_pixels(buf: bytes, width: int, y_top: int, y_bot: int, x_left: int, scale: int, bg_luma: float) -> int:
+    hits = 0
+    cy0 = max(y_top, y_top + 2 * scale)
+    cy1 = min(y_bot, y_bot - max(1, scale // 2))
+    cx0 = max(0, x_left + scale)
+    cx1 = min(width, x_left + 12 * scale)
+    min_luma = max(195.0, bg_luma + 40.0)
+    for y in range(cy0, cy1):
+        base = y * width * 3
+        for x in range(cx0, cx1):
+            idx = base + x * 3
+            r, g, b = buf[idx], buf[idx + 1], buf[idx + 2]
+            if r >= 195 and g >= 195 and b >= 195 and (r + g + b) / 3.0 >= min_luma:
+                if max(r, g, b) - min(r, g, b) <= 25:
+                    hits += 1
+    return hits
+
+
+def is_chat_input_bar_visible(
+    after_image: tuple[int, int, bytes] | None,
+    before_image: tuple[int, int, bytes] | None = None,
+    preferred_scale: int | None = None,
+) -> tuple[bool, str]:
+    """Locally confirm Minecraft's bottom ChatScreen input bar is visible in the window image."""
+    if after_image is None:
+        return False, "no_image"
+    w, h, abuf = after_image
+    if w < 160 or h < 100 or len(abuf) < w * h * 3:
+        return False, "invalid_image_dimensions"
+
+    bbuf = (
+        before_image[2]
+        if (
+            before_image is not None
+            and before_image[0] == w
+            and before_image[1] == h
+            and len(before_image[2]) >= w * h * 3
+        )
+        else None
+    )
+
+    if preferred_scale is None:
+        preferred_scale = _read_instance_gui_scale()
+    scales = []
+    if preferred_scale and 1 <= preferred_scale <= 6:
+        scales.append(preferred_scale)
+    for s in (2, 3, 4, 1, 5, 6):
+        if s not in scales:
+            scales.append(s)
+
+    saw_pitch_dark = False
+    for s in scales:
+        y_top = h - 14 * s
+        y_bot = h - 2 * s
+        x_l = 2 * s
+        x_r = w - 2 * s
+        if y_top < 8 or y_bot >= h or x_r - x_l < 100:
+            continue
+
+        lx0 = max(x_l + max(10, 8 * s), int(w * 0.04))
+        lx1 = int(w * 0.28)
+        rx0 = int(w * 0.72)
+        rx1 = min(x_r - max(10, 8 * s), int(w * 0.96))
+        if lx1 - lx0 < 16 or rx1 - rx0 < 16:
+            continue
+
+        above_ys = list(range(max(0, y_top - max(2, s)), y_top))
+        in_ys = list(range(y_top + max(1, s // 2), y_bot - max(1, s // 2), max(1, s)))
+        below_ys = list(range(y_bot, min(h, y_bot + max(2, s))))
+        if not above_ys or not in_ys or not below_ys:
+            continue
+
+        def _mean_rows(buf: bytes, ys: list[int], x0: int, x1: int) -> float:
+            return sum(_row_segment_luma(buf, w, yy, x0, x1) for yy in ys) / len(ys)
+
+        la = _mean_rows(abuf, above_ys, lx0, lx1)
+        li = _mean_rows(abuf, in_ys, lx0, lx1)
+        lb = _mean_rows(abuf, below_ys, lx0, lx1)
+        ra = _mean_rows(abuf, above_ys, rx0, rx1)
+        ri = _mean_rows(abuf, in_ys, rx0, rx1)
+        rb = _mean_rows(abuf, below_ys, rx0, rx1)
+
+        l_drop_top = _row_segment_luma(abuf, w, y_top - 1, lx0, lx1) - _row_segment_luma(abuf, w, y_top, lx0, lx1)
+        l_rise_bot = _row_segment_luma(abuf, w, y_bot, lx0, lx1) - _row_segment_luma(abuf, w, y_bot - 1, lx0, lx1)
+        r_drop_top = _row_segment_luma(abuf, w, y_top - 1, rx0, rx1) - _row_segment_luma(abuf, w, y_top, rx0, rx1)
+        r_rise_bot = _row_segment_luma(abuf, w, y_bot, rx0, rx1) - _row_segment_luma(abuf, w, y_bot - 1, rx0, rx1)
+
+        def _side_step(a: float, i: float, b: float, dt: float, rb_step: float) -> str:
+            if a < 8.0 and b < 8.0:
+                return "dark"
+            if (
+                i / max(1.0, a) <= 0.76
+                and i / max(1.0, b) <= 0.76
+                and (a - i) >= 4.0
+                and (b - i) >= 4.0
+                and dt >= 4.0
+                and rb_step >= 4.0
+            ):
+                return "bar"
+            return "none"
+
+        l_state = _side_step(la, li, lb, l_drop_top, l_rise_bot)
+        r_state = _side_step(ra, ri, rb, r_drop_top, r_rise_bot)
+        cursor_hits = _count_chat_cursor_pixels(abuf, w, y_top, y_bot, x_l, s, li)
+
+        if l_state == "bar" and r_state == "bar":
+            return True, f"chat_bar_edges(scale={s},cursor={cursor_hits})"
+        if ((l_state == "bar" and r_state == "dark") or (r_state == "bar" and l_state == "dark")) and cursor_hits >= 3 * s * s:
+            return True, f"chat_bar_edge_and_cursor(scale={s},cursor={cursor_hits})"
+
+        # Differential check against pre-'t' screenshot (cancels world texture, rejects full-screen dim)
+        if bbuf is not None:
+            b_la = _mean_rows(bbuf, above_ys, lx0, lx1)
+            b_li = _mean_rows(bbuf, in_ys, lx0, lx1)
+            b_lb = _mean_rows(bbuf, below_ys, lx0, lx1)
+            b_ra = _mean_rows(bbuf, above_ys, rx0, rx1)
+            b_ri = _mean_rows(bbuf, in_ys, rx0, rx1)
+            b_rb = _mean_rows(bbuf, below_ys, rx0, rx1)
+
+            def _diff_side(ba: float, bi: float, bb: float, aa: float, ai: float, ab: float) -> str:
+                if bi < 8.0:
+                    return "dark"
+                inside_darkened = (ai / max(1.0, bi) <= 0.76) and ((bi - ai) >= 4.0)
+                above_stable = (ba < 8.0) or (aa / max(1.0, ba) >= 0.80)
+                below_stable = (bb < 8.0) or (ab / max(1.0, bb) >= 0.80)
+                if inside_darkened and above_stable and below_stable:
+                    return "bar"
+                return "none"
+
+            dl = _diff_side(b_la, b_li, b_lb, la, li, lb)
+            dr = _diff_side(b_ra, b_ri, b_rb, ra, ri, rb)
+            if dl == "bar" and dr == "bar":
+                return True, f"chat_bar_diff(scale={s},cursor={cursor_hits})"
+            before_cursor = _count_chat_cursor_pixels(bbuf, w, y_top, y_bot, x_l, s, b_li)
+            if dl == "dark" and dr == "dark":
+                if cursor_hits >= 3 * s * s and before_cursor < s * s:
+                    return True, f"chat_cursor_appeared(scale={s},cursor={cursor_hits})"
+                saw_pitch_dark = True
+            elif ((dl == "bar" and dr == "dark") or (dr == "bar" and dl == "dark")) and cursor_hits >= 3 * s * s:
+                return True, f"chat_bar_diff_and_cursor(scale={s},cursor={cursor_hits})"
+        elif l_state == "dark" and r_state == "dark":
+            saw_pitch_dark = True
+
+    if saw_pitch_dark:
+        return False, "dark_background_no_cursor"
+    return False, "chat_bar_not_detected"
+
+
+def _snapshot_log_position(log_path: str | None = None) -> tuple[int | None, int]:
+    path = log_path or LOG_PATH
+    try:
+        st = os.stat(path)
+        return st.st_ino, st.st_size
+    except OSError:
+        return None, 0
+
+
+def _log_line_matches_sent_chat(raw_line: str, expected_text: str, expected_user: str | None = None) -> bool:
+    if not raw_line or "[CHAT]" not in raw_line:
+        return False
+    user = (expected_user or ACTIVE_USER or "").strip()
+    expected = re.sub(r"\s+", " ", (expected_text or "").strip())[:256]
+    if not user or not expected:
+        return False
+    chat_idx = raw_line.find("[CHAT]")
+    chat_content = clean_mc_codes(raw_line[chat_idx + 6 :].strip())
+    sender, msg, is_dm = parse_chat_line(chat_content)
+    if is_dm or not sender or msg is None:
+        return False
+    sender_clean = sender.strip()
+    if "#" in sender_clean or sender_clean.lower() != user.lower():
+        return False
+    actual = re.sub(r"\s+", " ", msg.strip())
+    return actual == expected
+
+
+def _verify_chat_delivery_in_log(
+    expected_text: str,
+    start_ino: int | None,
+    start_offset: int,
+    log_path: str | None = None,
+    expected_user: str | None = None,
+    timeout_s: float | None = None,
+    poll_s: float | None = None,
+) -> bool:
+    path = log_path or LOG_PATH
+    timeout = CHAT_DELIVERY_TIMEOUT_S if timeout_s is None else timeout_s
+    poll = CHAT_DELIVERY_POLL_S if poll_s is None else poll_s
+    deadline = time.monotonic() + max(0.0, timeout)
+    cur_ino = start_ino
+    cur_offset = max(0, start_offset)
+
+    while True:
+        try:
+            st = os.stat(path)
+            if cur_ino is not None and st.st_ino != cur_ino:
+                cur_ino = st.st_ino
+                cur_offset = 0
+            elif st.st_size < cur_offset:
+                cur_offset = 0
+            if cur_ino is None:
+                cur_ino = st.st_ino
+
+            if st.st_size > cur_offset:
+                with open(path, "rb") as fh:
+                    fh.seek(cur_offset)
+                    while True:
+                        line_start = fh.tell()
+                        raw_bytes = fh.readline()
+                        if not raw_bytes:
+                            break
+                        text_line = raw_bytes.decode("utf-8", errors="replace")
+                        if _log_line_matches_sent_chat(text_line, expected_text, expected_user=expected_user):
+                            return True
+                        if raw_bytes.endswith(b"\n"):
+                            cur_offset = fh.tell()
+                        else:
+                            cur_offset = line_start
+                            break
+        except OSError:
+            pass
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        time.sleep(min(poll, remaining))
+
+
+def _run_uinput(tokens, env, timeout: float = 8.0):
+    return subprocess.run(
+        [UINPUT_BIN, *tokens],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _restore_previous_focus(context, target, previous):
+    if previous and _window_identity(previous) != _window_identity(target):
+        # Do not steal focus if the operator switched windows mid-action.
+        try:
+            context = _fresh_focused_target(context, target)
+            present = _compositor_windows(context)
+            if any(_window_identity(row) == _window_identity(previous) for row in present):
+                _window_action(context, 'focus', previous['id'])
+        except (InputRefused, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, struct.error):
+            logger.warning('Minecraft input completed; previous focus was not safely restored')
 
 
 def _guarded_input(tokens, sent_text=None, close_after=False):
@@ -1680,12 +2728,11 @@ def _guarded_input(tokens, sent_text=None, close_after=False):
         previous = previous[0] if len(previous) == 1 else None
         if not target.get('is_focused'):
             _window_action(context,'focus',target['id'])
-            time.sleep(0.2)
+            time.sleep(FOCUS_SETTLE_DELAY_S)
         context = _fresh_focused_target(context,target)
         # One last fresh focus observation immediately before global input.
         context = _fresh_focused_target(context,target)
-        result = subprocess.run([UINPUT_BIN,*tokens],env=context['env'],capture_output=True,
-                                text=True,timeout=8,check=False)
+        result = _run_uinput(tokens, context['env'], timeout=8)
         if result.returncode != 0:
             raise InputRefused('uinput command failed; input completion is unconfirmed')
         if sent_text is not None:
@@ -1693,15 +2740,8 @@ def _guarded_input(tokens, sent_text=None, close_after=False):
         if close_after:
             context = _fresh_focused_target(context,target)
             _window_action(context,'close',target['id'])
-        elif previous and _window_identity(previous) != _window_identity(target):
-            # Do not steal focus if the operator switched windows mid-action.
-            try:
-                context = _fresh_focused_target(context,target)
-                present = _compositor_windows(context)
-                if any(_window_identity(row)==_window_identity(previous) for row in present):
-                    _window_action(context,'focus',previous['id'])
-            except (InputRefused,OSError,ValueError,KeyError,TypeError,IndexError,AttributeError,struct.error):
-                logger.warning('Minecraft input completed; previous focus was not safely restored')
+        else:
+            _restore_previous_focus(context, target, previous)
         return True
     except (InputRefused,OSError,ValueError,KeyError,TypeError,IndexError,AttributeError,struct.error,subprocess.TimeoutExpired) as exc:
         logger.warning('Minecraft action refused or incomplete: %s',exc)
@@ -1715,10 +2755,258 @@ def send_command(command: str):
     return _guarded_input(['sleep:200', 'slash', 'sleep:250', f'type:{cmd_name}', 'sleep:150', 'enter', 'sleep:100'], f'/{cmd_name}')
 
 
+def _uinput_typing_timeout(reply: str) -> float:
+    return max(8.0, 3.0 + (UINPUT_DEVICE_SETTLE_MS / 1000.0) + 0.12 * len(reply or ""))
+
+
+def _save_send_debug_artifacts(
+    stages: dict,
+    reason: str,
+    debug_dir: str | None = None,
+    keep: int = SEND_DEBUG_KEEP,
+) -> str | None:
+    """Keep before/after/retry game screenshots and OCR text on send failure; retain newest `keep` attempts."""
+    global _SEND_DEBUG_SEQ
+    root = debug_dir or SEND_DEBUG_DIR
+    try:
+        os.makedirs(root, exist_ok=True)
+        _SEND_DEBUG_SEQ += 1
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        attempt_dir = os.path.join(root, f"attempt_{stamp}_{_SEND_DEBUG_SEQ:04d}")
+        os.makedirs(attempt_dir, exist_ok=True)
+
+        stage_meta = {}
+        for stage_name in ("before", "after", "retry"):
+            info = stages.get(stage_name)
+            if not isinstance(info, dict):
+                continue
+            saved_img = None
+            src_path = info.get("path")
+            if isinstance(src_path, str) and src_path and os.path.isfile(src_path) and os.path.getsize(src_path) > 0:
+                dst_img = os.path.join(attempt_dir, f"{stage_name}.png")
+                shutil.copy2(src_path, dst_img)
+                saved_img = f"{stage_name}.png"
+            ocr_text = str(info.get("ocr_text") or "")
+            ocr_file = f"{stage_name}_ocr.txt"
+            with open(os.path.join(attempt_dir, ocr_file), "w", encoding="utf-8") as fh:
+                fh.write(ocr_text)
+            stage_meta[stage_name] = {
+                "ok": bool(info.get("ok")),
+                "backend": str(info.get("backend") or ""),
+                "error": str(info.get("error") or ""),
+                "image": saved_img,
+                "ocr": ocr_file,
+            }
+
+        with open(os.path.join(attempt_dir, "meta.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "timestamp_utc": stamp,
+                    "reason": str(reason or ""),
+                    "stages": stage_meta,
+                },
+                fh,
+                indent=2,
+            )
+
+        if keep > 0:
+            entries = sorted(
+                name
+                for name in os.listdir(root)
+                if name.startswith("attempt_") and os.path.isdir(os.path.join(root, name))
+            )
+            excess = len(entries) - keep
+            for old_name in entries[: max(0, excess)]:
+                shutil.rmtree(os.path.join(root, old_name), ignore_errors=True)
+
+        return attempt_dir
+    except OSError as exc:
+        logger.warning("Failed to persist Minecraft chat debug artifacts in %s: %s", root, exc)
+        return None
+
+
 def send_chat(reply: str):
     if not reply or reply.upper() == 'IGNORE':
         return False
-    return _guarded_input(['sleep:200', 't', 'sleep:250', f'type:{reply}', 'sleep:150', 'enter', 'sleep:100'], reply)
+
+    paused, remaining = is_sending_paused()
+    if paused:
+        logger.warning(
+            "Minecraft chat sending is paused for %.0fs more after consecutive failures; skipping send",
+            remaining,
+        )
+        return False
+
+    temp_paths: list[str] = []
+    debug_stages: dict[str, dict] = {}
+
+    def _new_shot_path() -> str:
+        fd, path = tempfile.mkstemp(prefix="mc-chat-check-", suffix=".png")
+        os.close(fd)
+        temp_paths.append(path)
+        return path
+
+    def _record_stage(stage_name: str, shot: dict, fallback_path: str) -> None:
+        debug_stages[stage_name] = {
+            "path": shot.get("path") or fallback_path,
+            "ocr_text": str(shot.get("ocr_text") or ""),
+            "ok": bool(shot.get("ok")),
+            "backend": str(shot.get("backend") or ""),
+            "error": str(shot.get("error") or ""),
+        }
+
+    def _fail_with_debug(reason: str, warn_msg: str, restore_focus: bool = True) -> bool:
+        saved_dir = _save_send_debug_artifacts(debug_stages, reason)
+        if saved_dir:
+            logger.warning("%s (debug=%s)", warn_msg, saved_dir)
+        else:
+            logger.warning("%s", warn_msg)
+        _record_send_failure(reason)
+        if restore_focus and context is not None and target is not None:
+            _restore_previous_focus(context, target, previous)
+        return False
+
+    context = None
+    target = None
+    previous = None
+    try:
+        context = resolve_action_session()
+        rows = _compositor_windows(context)
+        target = _minecraft_window(rows)
+        previous = [row for row in rows if row.get('is_focused') is True]
+        previous = previous[0] if len(previous) == 1 else None
+
+        # (1) Focus Minecraft if needed and wait for focus to settle (600-800ms) before the first key.
+        if not target.get('is_focused'):
+            _window_action(context, 'focus', target['id'])
+            time.sleep(FOCUS_SETTLE_DELAY_S)
+        context = _fresh_focused_target(context, target)
+
+        # (5) Pre-check: capture Minecraft window before pressing 't' and abort if a non-chat screen is open.
+        before_path = _new_shot_path()
+        before_shot = _capture_mc_window_screenshot(context, target, before_path, want_ocr=True)
+        _record_stage("before", before_shot, before_path)
+        if not before_shot.get("ok"):
+            reason = f"pre-chat screenshot failed: {before_shot.get('error') or 'unknown error'}"
+            return _fail_with_debug(
+                reason,
+                f"Cannot verify Minecraft screen before opening chat ({reason}); pressing nothing",
+            )
+
+        before_ocr = str(before_shot.get("ocr_text") or "")
+        pre_non_chat = detect_non_chat_screen(before_ocr)
+        if pre_non_chat:
+            reason = f"non-chat screen detected before 't': {pre_non_chat}"
+            return _fail_with_debug(
+                reason,
+                f"Refusing to send chat ({reason}); pressing nothing",
+            )
+
+        before_rgb = _load_rgb_image(before_shot.get("path") or before_path)
+
+        # (2) Press 't' ONLY (with leading device-settle sleep), then confirm chat is actually open BEFORE typing any text.
+        context = _fresh_focused_target(context, target)
+        open_res = _run_uinput([f'sleep:{UINPUT_DEVICE_SETTLE_MS}', 't'], context['env'], timeout=8)
+        if open_res.returncode != 0:
+            reason = f"uinput failed pressing 't' (exit {open_res.returncode})"
+            return _fail_with_debug(
+                reason,
+                f"Minecraft chat open failed ({reason}); not typing text",
+            )
+
+        time.sleep(CHAT_OPEN_SETTLE_DELAY_S)
+        context = _fresh_focused_target(context, target)
+
+        after_path = _new_shot_path()
+        after_shot = _capture_mc_window_screenshot(context, target, after_path, want_ocr=True)
+        _record_stage("after", after_shot, after_path)
+        if not after_shot.get("ok"):
+            reason = f"post-'t' screenshot failed: {after_shot.get('error') or 'unknown error'}"
+            return _fail_with_debug(
+                reason,
+                f"Chat open unconfirmed ({reason}); not typing text and pressing nothing else",
+            )
+
+        after_ocr = str(after_shot.get("ocr_text") or "")
+        after_rgb = _load_rgb_image(after_shot.get("path") or after_path)
+
+        post_non_chat = detect_non_chat_screen(after_ocr, before_image=before_rgb, after_image=after_rgb)
+        if post_non_chat:
+            reason = f"non-chat screen detected after 't': {post_non_chat}"
+            return _fail_with_debug(
+                reason,
+                f"Refusing to type chat text ({reason}); pressing nothing else",
+            )
+
+        chat_open, chat_detail = is_chat_input_bar_visible(after_rgb, before_image=before_rgb)
+        if not chat_open and chat_detail == "dark_background_no_cursor":
+            # On pitch-black scenes the blinking underscore cursor may be mid-off phase; re-read once with no keys pressed.
+            time.sleep(CHAT_OPEN_DARK_RETRY_DELAY_S)
+            context = _fresh_focused_target(context, target)
+            retry_path = _new_shot_path()
+            retry_shot = _capture_mc_window_screenshot(context, target, retry_path, want_ocr=True)
+            _record_stage("retry", retry_shot, retry_path)
+            if retry_shot.get("ok"):
+                retry_ocr = str(retry_shot.get("ocr_text") or "")
+                retry_rgb = _load_rgb_image(retry_shot.get("path") or retry_path)
+                retry_non_chat = detect_non_chat_screen(retry_ocr, before_image=before_rgb, after_image=retry_rgb)
+                if retry_non_chat:
+                    reason = f"non-chat screen detected on re-check: {retry_non_chat}"
+                    return _fail_with_debug(
+                        reason,
+                        f"Refusing to type chat text ({reason}); pressing nothing else",
+                    )
+                chat_open, chat_detail = is_chat_input_bar_visible(retry_rgb, before_image=before_rgb)
+
+        if not chat_open:
+            reason = f"chat input bar not visible ({chat_detail})"
+            return _fail_with_debug(
+                reason,
+                f"Minecraft chat open unconfirmed ({reason}); not typing text and pressing nothing else",
+            )
+
+        # (3) Snapshot latest.log offset before typing/enter, then verify <ACTIVE_USER> echo within 5s.
+        start_ino, start_offset = _snapshot_log_position(LOG_PATH)
+        context = _fresh_focused_target(context, target)
+        type_timeout = _uinput_typing_timeout(reply)
+        type_res = _run_uinput(
+            [f'sleep:{UINPUT_DEVICE_SETTLE_MS}', 'backspace', 'sleep:60', f'type:{reply}', 'sleep:150', 'enter', 'sleep:100'],
+            context['env'],
+            timeout=type_timeout,
+        )
+        if type_res.returncode != 0:
+            reason = f"uinput failed typing chat text (exit {type_res.returncode})"
+            return _fail_with_debug(
+                reason,
+                f"Minecraft chat typing failed ({reason})",
+            )
+
+        _restore_previous_focus(context, target, previous)
+
+        delivered = _verify_chat_delivery_in_log(reply, start_ino, start_offset)
+        if not delivered:
+            return _fail_with_debug(
+                "chat delivery unconfirmed",
+                f"chat delivery unconfirmed ({ACTIVE_USER}): {reply}",
+                restore_focus=False,
+            )
+
+        _record_send_success()
+        record_bot_sent(reply)
+        logger.info("Sent chat (%s): %s", ACTIVE_USER, reply)
+        return True
+    except (InputRefused, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, struct.error, subprocess.TimeoutExpired) as exc:
+        return _fail_with_debug(
+            str(exc),
+            f"Minecraft chat send refused or incomplete: {exc}",
+        )
+    finally:
+        for path in temp_paths:
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
 
 
 def execute_jump():
@@ -1802,12 +3090,119 @@ def seed_recent_context_from_log():
         pass
 
 
+JOIN_EVENT_RE = re.compile(
+    r"^([A-Za-z0-9_]{3,16})(?:\s+\[[^\]]+\])*\s+joined\s+(?:Crazy-Fools\.co\.uk|the game)\b",
+    re.IGNORECASE,
+)
+AFK_RETURN_RE = re.compile(
+    r"^\*\s+([A-Za-z0-9_]{3,16})\s+is no longer AFK\.?$",
+    re.IGNORECASE,
+)
+JOIN_GREET_COOLDOWN_S = 1800.0
+AFK_WB_COOLDOWN_S = 1800.0
+_JOIN_GREET_HISTORY: dict[str, float] = {}
+_AFK_WB_HISTORY: dict[str, float] = {}
+_LAST_JOIN_GREETING = ""
+_LAST_AFK_WB = ""
+
+
+def _extract_join_player_from_line(raw_line: str) -> str | None:
+    line = raw_line.strip()
+    if not line or "[CHAT]" not in line:
+        return None
+    chat_idx = line.find("[CHAT]")
+    chat_content = clean_mc_codes(line[chat_idx + 6:].strip())
+    if not chat_content or chat_content.startswith("<"):
+        return None
+    m = JOIN_EVENT_RE.match(chat_content)
+    if not m:
+        return None
+    return m.group(1)
+
+
+def _extract_afk_return_player_from_line(raw_line: str) -> str | None:
+    line = raw_line.strip()
+    if not line or "[CHAT]" not in line:
+        return None
+    chat_idx = line.find("[CHAT]")
+    chat_content = clean_mc_codes(line[chat_idx + 6:].strip())
+    if not chat_content or chat_content.startswith("<"):
+        return None
+    m = AFK_RETURN_RE.match(chat_content)
+    if not m:
+        return None
+    return m.group(1)
+
+
+def _pick_join_greeting(player: str) -> str:
+    global _LAST_JOIN_GREETING
+    options = [
+        "yo",
+        "hi",
+        "hey",
+        "hello",
+        f"yo {player}",
+        f"hi {player}",
+        f"hey {player}",
+    ]
+    candidates = [opt for opt in options if opt != _LAST_JOIN_GREETING] or options
+    choice = random.choice(candidates)
+    _LAST_JOIN_GREETING = choice
+    return choice
+
+
+def _pick_afk_wb(player: str) -> str:
+    global _LAST_AFK_WB
+    options = [
+        "wb",
+        f"wb {player}",
+    ]
+    candidates = [opt for opt in options if opt != _LAST_AFK_WB] or options
+    choice = random.choice(candidates)
+    _LAST_AFK_WB = choice
+    return choice
+
+
 def _drain_available_chat_events(f, recent_seen: collections.OrderedDict) -> list[tuple[str, str, bool, str]]:
     actionable = []
     while True:
         line = f.readline()
         if not line:
             break
+        joined_player = _extract_join_player_from_line(line)
+        if joined_player:
+            p_clean = joined_player.strip().lower()
+            exempt_tracking = [t.lower() for t in TARGET_NAMES] + [ACTIVE_USER.lower()]
+            if p_clean not in exempt_tracking:
+                KNOWN_PLAYERS.add(p_clean)
+                KNOWN_PLAYERS.add(normalize_name(p_clean))
+            if p_clean == ACTIVE_USER.lower():
+                continue
+            now = time.time()
+            last_greeted = _JOIN_GREET_HISTORY.get(p_clean)
+            if last_greeted is not None and now - last_greeted < JOIN_GREET_COOLDOWN_S:
+                continue
+            _JOIN_GREET_HISTORY[p_clean] = now
+            actionable.append((joined_player, "__PLAYER_JOINED__", False, "player joined"))
+            continue
+
+        afk_back_player = _extract_afk_return_player_from_line(line)
+        if afk_back_player:
+            p_clean = afk_back_player.strip().lower()
+            exempt_tracking = [t.lower() for t in TARGET_NAMES] + [ACTIVE_USER.lower()]
+            if p_clean not in exempt_tracking:
+                KNOWN_PLAYERS.add(p_clean)
+                KNOWN_PLAYERS.add(normalize_name(p_clean))
+            if p_clean == ACTIVE_USER.lower():
+                continue
+            now = time.time()
+            last_wb = _AFK_WB_HISTORY.get(p_clean)
+            if last_wb is not None and now - last_wb < AFK_WB_COOLDOWN_S:
+                continue
+            _AFK_WB_HISTORY[p_clean] = now
+            actionable.append((afk_back_player, "__AFK_RETURN__", False, "afk return"))
+            continue
+
         parsed = _extract_chat_event_from_line(line)
         if not parsed:
             continue
@@ -1871,6 +3266,7 @@ def main():
 
     configure_session(user=args.user, persona=args.persona, instance=args.instance, log=args.log)
     logger.info(f"Starting Minecraft Chat Responder for {ACTIVE_USER} ({ACTIVE_PERSONA} persona), monitoring {LOG_PATH}")
+    check_startup_capture_tools()
     while not os.path.exists(LOG_PATH):
         if not is_gate_authorized():
             sys.exit(0)
@@ -1916,11 +3312,11 @@ def main():
                 time.sleep(0.05)
                 continue
 
-            # Coalesce rapid multi-line bursts (wait until 1.4s of quiet, up to 3.2s max)
+            # Coalesce rapid multi-line bursts (wait until 0.45s of quiet, up to 1.2s max)
             burst_start = time.time()
             last_event_ts = burst_start
-            while time.time() - last_event_ts < 1.4 and time.time() - burst_start < 3.2:
-                time.sleep(0.15)
+            while time.time() - last_event_ts < 0.45 and time.time() - burst_start < 1.2:
+                time.sleep(0.1)
                 more = _drain_available_chat_events(f, recent_seen)
                 if more:
                     batch.extend(more)
@@ -1928,14 +3324,45 @@ def main():
 
             # Enforce cooldown between outgoing messages while draining any newly arriving lines
             now = time.time()
-            if now - last_sent_time < 2.5:
-                time.sleep(2.5 - (now - last_sent_time))
+            if now - last_sent_time < 1.5:
+                time.sleep(1.5 - (now - last_sent_time))
                 batch.extend(_drain_available_chat_events(f, recent_seen))
 
-            sender, _, is_dm, reason = batch[-1]
-            same_sender_msgs = [m for s, m, _, _ in batch if s == sender]
-            msg = " | ".join(same_sender_msgs[-4:]) if len(same_sender_msgs) > 1 else batch[-1][1]
+            non_auto_events = [ev for ev in batch if ev[3] not in ("player joined", "afk return")]
+            active_batch = non_auto_events or batch
+            sender, _, is_dm, reason = active_batch[-1]
+            same_sender_msgs = [m for s, m, _, _ in active_batch if s == sender]
+            msg = " | ".join(same_sender_msgs[-4:]) if len(same_sender_msgs) > 1 else active_batch[-1][1]
             logger.info(f"Processing chat from {sender} (reason={reason}, DM={is_dm}, burst={len(batch)}): {msg}")
+
+            paused_now, paused_rem = is_sending_paused()
+            if paused_now:
+                logger.warning(
+                    "Skipping chat reply while Minecraft chat sending is paused (%.0fs remaining)",
+                    paused_rem,
+                )
+                continue
+
+            if reason == "player joined" and msg == "__PLAYER_JOINED__":
+                greeting = _pick_join_greeting(sender)
+                if send_chat(greeting):
+                    last_sent_time = time.time()
+                continue
+
+            if reason == "afk return" and msg == "__AFK_RETURN__":
+                wb_msg = _pick_afk_wb(sender)
+                if send_chat(wb_msg):
+                    last_sent_time = time.time()
+                continue
+
+            if reason == "room greeting":
+                global _LAST_ROOM_GREETING_REPLY_TS
+                greeting = _pick_join_greeting(sender)
+                if send_chat(greeting):
+                    now_ts = time.time()
+                    last_sent_time = now_ts
+                    _LAST_ROOM_GREETING_REPLY_TS = now_ts
+                continue
 
             raw_reply = query_gemini_brain(sender, msg, is_dm=is_dm, reason=reason)
 
@@ -1955,7 +3382,6 @@ def main():
                     if send_chat(clean_reply):
                         global LAST_BOT_ADDRESSED
                         LAST_BOT_ADDRESSED = (sender.split("#")[0].strip().lower(), time.time())
-                        logger.info(f"Sent chat ({ACTIVE_USER}): {clean_reply}")
                         last_sent_time = time.time()
                 elif clean_reply:
                     logger.info(f"Suppressed repetitive final reply: {clean_reply}")

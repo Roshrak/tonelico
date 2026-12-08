@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 BRIDGE_URL = "http://127.0.0.1:8765/v1"
-LOCAL_BRIDGE_PREFIX = "openai/gemini-3.8-flash-"
+LOCAL_BRIDGE_PREFIX = "openai/gemini-4-"
 AIDER_ARTIFACTS = {".aider.chat.history.md", ".aider.input.history"}
 
 
@@ -137,14 +137,14 @@ def build_models(args, env):
     elif has_openai:
         editor_model = "openai/gpt-4o-mini"
     else:
-        editor_model = "openai/gemini-3.8-flash-medium"
+        editor_model = "openai/gemini-4-hydrogen-medium"
 
     if args.architect_model:
         architect_model = args.architect_model
     elif has_openai:
         architect_model = "openai/gpt-4o"
     else:
-        architect_model = "openai/gemini-3.8-flash-high"
+        architect_model = "openai/gemini-4-neon-xhigh"
 
     models = [architect_model, editor_model]
     has_local_bridge = any(is_local_bridge_model(model) for model in models)

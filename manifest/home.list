@@ -59,6 +59,11 @@
 .config/mpv
 .config/fcitx5
 .config/easyeffects
+.config/pipewire/pipewire.conf.d
+.config/wireplumber/wireplumber.conf.d
+.local/share/wireplumber/scripts
+.config/ocr
+.config/vnbook-ocr
 .config/niri
 .config/umbriel
 .config/mango

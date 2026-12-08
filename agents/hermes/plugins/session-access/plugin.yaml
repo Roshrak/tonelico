@@ -1,5 +1,5 @@
 name: session-access
-version: 1.0.0
-description: "Enable seamless cross-origin session access and switching for gateway admins."
+version: 1.0.1
+description: "Enable seamless cross-origin session access and switching for gateway admins (v1.0.1: sync/async _normalize_source_for_session_key fix; keeps upstream _resume_target_allowed gate)."
 author: "Antigravity"
 hooks: []

@@ -47,12 +47,30 @@ function usageDelta(current: TokenUsage | undefined, baseline: TokenUsage | unde
   return delta;
 }
 
-function agyEnvironment(): NodeJS.ProcessEnv {
+export const DEFAULT_IDLE_TIMEOUT_SECONDS = 600;
+
+function positiveSeconds(value: string | undefined): number | undefined {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined;
+}
+
+export function resolveIdleTimeoutSeconds(timeoutSeconds: number, env: NodeJS.ProcessEnv = process.env): number {
+  const configuredIdle = positiveSeconds(env.AGY_CONTROL_IDLE_TIMEOUT);
+  return Math.min(configuredIdle ?? DEFAULT_IDLE_TIMEOUT_SECONDS, timeoutSeconds);
+}
+
+export function agyEnvironment(
+  idleTimeoutSeconds: number = positiveSeconds(process.env.AGY_CONTROL_IDLE_TIMEOUT) ?? DEFAULT_IDLE_TIMEOUT_SECONDS,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   const sensitive = /(authorization|api[_-]?key|token|secret|password|credential|connection)/i;
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(sourceEnv)) {
     if (value !== undefined && !sensitive.test(key)) env[key] = value;
   }
+  env.AGY_CONTROL_NO_CASCADE = "1";
+  const configuredResponse = positiveSeconds(env.AGY_RESPONSE_TIMEOUT);
+  env.AGY_RESPONSE_TIMEOUT = String(configuredResponse ?? idleTimeoutSeconds);
   return env;
 }
 
@@ -81,7 +99,11 @@ export class AgyRunner implements AgyRunnerLike {
 
   async run(job: RunnerJob): Promise<AgyOutcome> {
     const executable = await resolveExecutable(job.command);
-    const child = spawn(executable, job.args, { cwd: job.cwd, windowsHide: true, env: agyEnvironment(), detached: !process.platform.startsWith("win") });
+    const configuredIdle = positiveSeconds(process.env.AGY_CONTROL_IDLE_TIMEOUT);
+    const idleLimitSeconds = configuredIdle ?? DEFAULT_IDLE_TIMEOUT_SECONDS;
+    const idleTimeoutSeconds = resolveIdleTimeoutSeconds(job.timeoutSeconds);
+    const armIdleTimer = idleLimitSeconds < job.timeoutSeconds;
+    const child = spawn(executable, job.args, { cwd: job.cwd, windowsHide: true, env: agyEnvironment(idleLimitSeconds), detached: !process.platform.startsWith("win") });
     const eventLog = createWriteStream(job.eventLogPath, { flags: "a", mode: 0o600 });
     const stderrLog = createWriteStream(job.stderrLogPath, { flags: "a", mode: 0o600 });
     const usage: TokenUsage = {};
@@ -93,27 +115,47 @@ export class AgyRunner implements AgyRunnerLike {
     let stdoutBuffer = "";
     let stderrBuffer = "";
     let timedOut = false;
+    let idleTimedOut = false;
     let cancelledByBudget = false;
     let settled = false;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
 
     return await new Promise<AgyOutcome>((resolve) => {
+      let idleTimer: NodeJS.Timeout | undefined;
+      const resetIdleTimer = (): void => {
+        if (idleTimer) clearTimeout(idleTimer);
+        if (armIdleTimer && idleTimeoutSeconds > 0 && !timedOut && !cancelledByBudget && !settled) {
+          idleTimer = setTimeout(() => {
+            if (timedOut || cancelledByBudget || settled) return;
+            idleTimedOut = true;
+            clearTimeout(timer);
+            void stop("timeout");
+          }, idleTimeoutSeconds * 1000);
+        }
+      };
       const finish = (outcome: AgyOutcome): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (idleTimer) clearTimeout(idleTimer);
         this.processes.delete(job.runId);
         eventLog.end();
         stderrLog.end();
         resolve(outcome);
       };
       const stop = async (reason: "timeout" | "budget") => {
-        if (reason === "timeout") timedOut = true;
-        else cancelledByBudget = true;
+        if (reason === "timeout") {
+          timedOut = true;
+          clearTimeout(timer);
+          if (idleTimer) clearTimeout(idleTimer);
+        } else {
+          cancelledByBudget = true;
+        }
         await this.kill(job.runId).catch(() => undefined);
       };
       const timer = setTimeout(() => { void stop("timeout"); }, job.timeoutSeconds * 1000);
+      resetIdleTimer();
       const writeEventLine = (event: AgyEvent) => {
         const copy = JSON.parse(JSON.stringify(event)) as AgyEvent;
         if (copy.event === "result" && copy.result) {
@@ -157,6 +199,7 @@ export class AgyRunner implements AgyRunnerLike {
       };
 
       child.stdout?.on("data", (chunk: Buffer) => {
+        resetIdleTimer();
         stdoutBuffer += stdoutDecoder.write(chunk);
         let newline: number;
         while ((newline = stdoutBuffer.indexOf("\n")) >= 0) {
@@ -167,6 +210,7 @@ export class AgyRunner implements AgyRunnerLike {
         if (Buffer.byteLength(stdoutBuffer, "utf8") > job.maxLogBytes) void stop("budget");
       });
       child.stderr?.on("data", (chunk: Buffer) => {
+        resetIdleTimer();
         stderrBuffer += stderrDecoder.write(chunk);
         if (stderrBuffer.length > 8192) {
           appendStderr(stderrBuffer);
@@ -184,8 +228,10 @@ export class AgyRunner implements AgyRunnerLike {
         if (cancelledByBudget) {
           finish({ state: "failed", failureReason: "budget_exceeded", errorMessage: "Token budget exceeded", exitCode: code, conversationId, model, structuredOutput: result?.structured_output, numTurns: result?.num_turns, usage, conversationUsage: result?.usage });
         } else if (timedOut) {
-          finish({ state: "timeout", failureReason: "timeout", errorMessage: `AGY exceeded ${job.timeoutSeconds}s`, exitCode: code, conversationId, model, usage });
-        } else if (/quota.*(exhaust|exceeded)|resource.*exhausted/i.test(`${stderr}${result?.response || ""}`)) {
+          finish({ state: "timeout", failureReason: "timeout", errorMessage: idleTimedOut ? `AGY model unresponsive for ${idleTimeoutSeconds}s` : `AGY exceeded ${job.timeoutSeconds}s`, exitCode: code, conversationId, model, usage });
+        } else if (code === 124 && /timeout:\s*no response from model/i.test(stderr)) {
+          finish({ state: "timeout", failureReason: "timeout", errorMessage: stderr.trim().slice(-500), exitCode: code, conversationId, model, usage });
+        } else if (/quota.*(exhaust|exceeded)|resource.*exhausted|all accounts exhausted|no accounts available|too many requests|\b429\b|rate.?limit|econnrefused|connection refused/i.test(`${stderr}${result?.response || ""}`)) {
           finish({ state: "failed", failureReason: "quota_exhausted", errorMessage: "AGY quota exhausted", exitCode: code, conversationId, model, usage });
         } else if (result) {
           const success = result.status === "SUCCESS" && result.structured_output !== undefined;

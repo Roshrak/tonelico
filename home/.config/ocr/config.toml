@@ -1,0 +1,65 @@
+# Unified OCR Router configuration (~/.config/ocr/config.toml)
+# Default mode stays "auto" until benchmark selection is finalized.
+
+default_mode = "auto"
+
+[paths]
+output_root = "~/OCR/Scanned"
+failed_root = "~/OCR/Failed"
+hermes_feed_root = "~/.hermes/ocr-data"
+ocr_tools_venv = "~/.local/share/ocr-tools/venv"
+hermes_ocr_python = "~/.local/share/hermes-ocr/venv/bin/python"
+vnocr_scan_bin = "~/.local/bin/vnocr-scan"
+gemini_web2api_dir = "~/gemini-web2api"
+gemini_web2api_python = "~/.venvs/gemini-web2api/bin/python"
+gemini_web2api_config = "~/gemini-web2api/config.json"
+env_file = "~/.hermes/.env"
+handlers_dir = "~/.local/lib/ocr_handlers"
+
+[tools]
+ffmpeg_bin = "/etc/profiles/per-user/aesc/bin/ffmpeg"
+ffprobe_bin = "/etc/profiles/per-user/aesc/bin/ffprobe"
+soffice_bin = "/etc/profiles/per-user/aesc/bin/soffice"
+
+[video]
+max_frames = 200
+min_interval_sec = 2.0
+scene_threshold = 0.2
+phash_threshold = 6
+
+[archive]
+max_files = 200
+max_total_bytes = 262144000
+max_member_bytes = 104857600
+
+[local]
+# Default offline OCR engine: "tesseract" (optional: "paddle")
+engine = "tesseract"
+use_paddle = false
+tesseract_lang = "vie+eng"
+tesseract_psm = "6"
+pdf_render_scale = 3.0
+
+[auto]
+# Native text / local OCR quality thresholds
+min_chars_per_page = 80
+min_diacritics_per_page = 3
+min_diacritics_ratio = 0.015
+try_local_first = true
+
+[ai]
+# HARD RULE: AI calls may ONLY target http://127.0.0.1:8007 or https://aistudio.hh18.dpdns.org.
+# Any other base URL (Antigravity, agy.hh18.dpdns.org, :8045, etc.) is refused.
+allowed_base_urls = [
+    "http://127.0.0.1:8007",
+    "https://aistudio.hh18.dpdns.org",
+]
+primary_base_url = "http://127.0.0.1:8007"
+secondary_base_url = "https://aistudio.hh18.dpdns.org"
+# Roshrak (Trong) chose hydrogen medium (aistudio2api model id).
+# TODO: :8007 (gemini-web2api) has no hydrogen model; model selection for :8007 is pending Roshrak's decision.
+model = "gemini-4-hydrogen-medium"
+primary_start_on_demand = true
+primary_startup_wait_sec = 20
+request_timeout_sec = 120
+vnbook_timeout_sec = 600

@@ -27,6 +27,14 @@ freeze_screen = true
 shadow = false
 contact_shadow = false
 
+[widget.launcher]
+type = "text"
+text = "aesc"
+color = "primary"
+
+[widget.launcher.actions]
+left = "panel-toggle launcher"
+
 [dock]
 shadow = false
 

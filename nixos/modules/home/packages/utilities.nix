@@ -20,6 +20,9 @@
         fzf
         tealdeer
         file
+        ffmpeg
+        poppler-utils
+        gitleaks
       ];
     }
   ;

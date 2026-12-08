@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Antigravity CLI with Google sign-in, fully separate from the proxy-routed `agy`.
+# Uses its own HOME (~/.agy-login-home), so its login and settings never touch
+# ~/.gemini/antigravity-cli (which AGY Control and `agy` rely on).
+export HOME="$HOME/.agy-login-home"
+unset GEMINI_API_KEY GOOGLE_GEMINI_BASE_URL
+exec /etc/profiles/per-user/aesc/bin/agy "$@"

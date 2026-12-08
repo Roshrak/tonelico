@@ -138,7 +138,11 @@ rsync -a --chmod=u+rwX,go+rX --no-links \
   --exclude='.hub/' --exclude='.curator_backups/' --exclude='.usage.json*' --exclude='.locks/' \
   --exclude='__pycache__' --exclude='*.pyc' \
   "$HERMES/skills"/ "$hm/skills"/
-rsync -a --chmod=u+rwX,go+rX --no-links --exclude='__pycache__' --exclude='*.pyc' "$HERMES/plugins"/ "$hm/plugins"/
+rsync -a --chmod=u+rwX,go+rX --no-links \
+  --exclude='.git/' --exclude='.git' --exclude='.github/' \
+  --exclude='__pycache__' --exclude='*.pyc' --exclude='*.lock' \
+  --exclude='*.disabled-*' --exclude='tests/' --exclude='CHANGELOG.md' \
+  "$HERMES/plugins"/ "$hm/plugins"/
 cp -p -- "$HERMES/scripts/clean-system.py" "$hm/scripts/"
 # Scheduled jobs: only the definition, never run history.
 jq '[.jobs[] | {name, script, no_agent, schedule: .schedule.display, deliver}]' \
@@ -158,25 +162,31 @@ cp -p -- "$H/agm-docker/compose.yml" "$am/"
 # --- 7. Helper scripts, systemd units, client instructions ------------------
 step "agents/bin, agents/systemd, agents/clients"
 mkdir -p "$REPO/agents/bin" "$REPO/agents/systemd" "$REPO/agents/clients"
-rm -f "$REPO"/agents/bin/* "$REPO"/agents/clients/*
-for f in agy_telegram_bot.py aistudio2api-ui aistudio2api-watchdog antigravity-manager \
-         argon-quota-router.py cua-driver gpu_market_search.py hermes-memory-guard \
-         import_pool_bundle.py mc_chat_responder_alt mc_responder_ctl npu-python \
-         paddleocr-mcp-local remote-mode scan_work_files.py slogout steam \
-         telegram_send.py tonelico-safe-update tonelico-safe-update.py \
-         uinput_type uinput_type.c xdg-open ytmusic_control.py; do
+rm -f "$REPO"/agents/bin/* "$REPO"/agents/systemd/* "$REPO"/agents/clients/*
+for f in agy agy-login agy-multi aistudio2api-ui aistudio2api-watchdog \
+         cua-driver gemini-web2api-ctl gemini-web2api-ui gemini-web2ctl \
+         gpu_market_search.py hermes-memory-guard hermes-pid-watcher iem-left \
+         import_pool_bundle.py keep-portrait noctalia-profile npu-python \
+         ocr-inbox-run ocr-router paddleocr-mcp-local remote-mode \
+         rotate-monitor rotate-monitor-hotkey scan_work_files.py slogout steam \
+         telegram_send.py tonelico-safe-update.py uinput_type.c \
+         update-llm-proxies.sh vn-ocr vnocr-scan xdg-open ytmusic_control.py; do
   if [ -f "$H/.local/bin/$f" ] && [ ! -L "$H/.local/bin/$f" ]; then
     cp -p -- "$H/.local/bin/$f" "$REPO/agents/bin/"
   fi
 done
-for u in agy-telegram.service aistudio2api.service aistudio2api-watchdog.service \
-         aistudio2api-watchdog.timer argon-quota-router.service argon-quota-router.timer \
-         hermes-memory-guard.path hermes-memory-guard.service hermes-memory-guard.timer; do
+for u in aistudio2api.service aistudio2api-watchdog.service \
+         aistudio2api-watchdog.timer gemini-web2api.service \
+         hermes-memory-guard.path hermes-memory-guard.service hermes-memory-guard.timer \
+         keep-portrait.service llm-proxies-autoupdate.service llm-proxies-autoupdate.timer \
+         ocr-inbox.path ocr-inbox.service rotate-monitor-hotkey.service; do
   if [ -f "$H/.config/systemd/user/$u" ] && [ ! -L "$H/.config/systemd/user/$u" ]; then
     cp -p -- "$H/.config/systemd/user/$u" "$REPO/agents/systemd/$u"
   fi
 done
-sed -E 's#/nix/store/[a-z0-9]{32}-hermes-agent-env#@HERMES_ENV@#g' \
+sed -E \
+  -e 's#/nix/store/[a-z0-9]{32}-hermes-agent-env#@HERMES_ENV@#g' \
+  -e 's#/nix/store/[a-z0-9]{32}-hermes-agent-[^/" ]+#@HERMES_PKG@#g' \
   "$H/.config/systemd/user/hermes-gateway.service" > "$REPO/agents/systemd/hermes-gateway.service"
 [ -f "$H/.claude/CLAUDE.md" ] && cp -p -- "$H/.claude/CLAUDE.md" "$REPO/agents/clients/CLAUDE.md"
 [ -f "$H/AGENTS.md" ] && cp -p -- "$H/AGENTS.md" "$REPO/agents/clients/AGENTS.md"

@@ -1,0 +1,49 @@
+[ocr]
+mode = "book"
+prompt_id = "vnmed-v2"
+model = "gemini-4-hydrogen-medium"
+long_edge_px = 2400
+image_format = "jpeg"
+jpeg_quality = 88
+temperature = 0.0
+max_tokens = 16000
+timeout_sec = 180
+concurrency = 10
+env_file = "~/.hermes/.env"
+
+[ladder]
+alt_models = ["gemini-4-hydrogen-medium"]
+strict_temperature = 0.2
+tile_overlap = 0.08
+
+[verify]
+enabled = true
+models = ["gemini-4-hydrogen-medium"]
+min_dose_hits = 3
+on_pass1_minority = "review"
+
+[[providers]]
+name = "gemini-web-8007"
+base_url = "http://127.0.0.1:8007/v1"
+key_env = "GEMINI_WEB2API_API_KEY"
+max_concurrency = 2
+start_concurrency = 2
+min_concurrency = 1
+weight = 10
+max_rpm = 6.0
+min_rpm = 1.5
+block_cooldown_sec = 900
+models = ["gemini-4-hydrogen-medium"]
+[providers.model_map]
+"gemini-4-hydrogen-medium" = "gemini-4-hydrogen(medium)"
+
+[[providers]]
+name = "aistudio2api"
+base_url = "https://aistudio.hh18.dpdns.org/v1"
+key_env = "AISTUDIO2API_API_KEY"
+max_concurrency = 8
+start_concurrency = 6
+min_concurrency = 1
+weight = 4
+restart_grace_sec = 25
+models = ["gemini-4-hydrogen-medium"]

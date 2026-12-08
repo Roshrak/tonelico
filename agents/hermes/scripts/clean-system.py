@@ -4,7 +4,7 @@
 Runs twice daily (09:00 and 21:00, 12h apart):
 1. FreeDesktop Trash items older than 12 hours (~/.local/share/Trash/{files,info,expunged})
 2. Desktop thumbnails older than 7 days (~/.cache/thumbnails)
-3. Chromium web, bytecode & GPU cache (~/.cache/chromium/*/{Cache,Code Cache,GPUCache})
+3. LibreWolf web, startup & thumbnail cache (~/.cache/librewolf/*/{cache2,startupCache,thumbnails})
 4. User temporary files in /tmp older than 2 days (excluding sockets, pipes & active sessions)
 5. Nix store garbage collection (nix-collect-garbage --delete-older-than 7d, skipped if a Nix build is active)
 6. Hermes temporary caches (audio_cache, image_cache, sandboxes >2d, cron/output >3d, scratch/terminal-output >1d)
@@ -240,17 +240,17 @@ def main() -> int:
     # 2. Desktop thumbnails older than 7 days
     thumbs_removed = clean_older_files(xdg_cache / "thumbnails", 7 * DAY, now)
 
-    # 3. Chromium web, bytecode & GPU cache
-    chromium_removed = 0
-    chromium_dir = xdg_cache / "chromium"
-    if chromium_dir.is_dir():
-        for profile in chromium_dir.iterdir():
+    # 3. LibreWolf web, startup & thumbnail cache
+    librewolf_removed = 0
+    librewolf_dir = xdg_cache / "librewolf"
+    if librewolf_dir.is_dir():
+        for profile in librewolf_dir.iterdir():
             if not profile.is_dir():
                 continue
-            for cache_sub in ("Cache", "Code Cache", "GPUCache"):
+            for cache_sub in ("cache2", "startupCache", "thumbnails"):
                 cdir = profile / cache_sub
                 if cdir.is_dir():
-                    chromium_removed += remove_tree_contents(cdir)
+                    librewolf_removed += remove_tree_contents(cdir)
 
     # 4. Temporary files in /tmp older than 2 days (+ orphaned Camoufox profiles > 6h)
     tmp_removed = clean_tmp(now)
@@ -360,7 +360,7 @@ def main() -> int:
     print("• **Cleaned targets:**")
     print(f"  - FreeDesktop Trash >12h (`~/.local/share/Trash`): {trash_removed} item(s)")
     print(f"  - Desktop thumbnails >7d (`~/.cache/thumbnails`): {thumbs_removed} file(s)")
-    print(f"  - Chromium cache (`Cache`, `Code Cache`, `GPUCache`): {chromium_removed} entry(s)")
+    print(f"  - LibreWolf cache (`cache2`, `startupCache`, `thumbnails`): {librewolf_removed} entry(s)")
     print(f"  - Temporary `/tmp` files (>2d): {tmp_removed} item(s)")
     print(f"  - Nix store garbage (>7d): {nix_summary}")
     print(f"  - Hermes temp caches (audio, image, scratch, sandboxes, cron output): {hermes_removed} item(s)")

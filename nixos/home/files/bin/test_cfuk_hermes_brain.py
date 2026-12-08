@@ -2,13 +2,36 @@
 """Unit tests for cfuk_hermes_brain.py."""
 from __future__ import annotations
 
+import atexit
 import json
+import logging
+import os
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+_TEST_STATE_DIR = tempfile.TemporaryDirectory(prefix="cfuk-brain-test-state-")
+os.environ.setdefault("MC_CHAT_RESPONDER_LOG", os.path.join(_TEST_STATE_DIR.name, "mc_chat_responder.log"))
+os.environ.setdefault("MC_CHAT_RESPONDER_DEBUG_DIR", os.path.join(_TEST_STATE_DIR.name, "debug"))
+
+
+def _cleanup_test_state_dir() -> None:
+    root_logger = logging.getLogger()
+    for handler in list(root_logger.handlers):
+        base = getattr(handler, "baseFilename", "")
+        if base and base.startswith(_TEST_STATE_DIR.name):
+            root_logger.removeHandler(handler)
+            try:
+                handler.close()
+            except Exception:
+                pass
+    _TEST_STATE_DIR.cleanup()
+
+
+atexit.register(_cleanup_test_state_dir)
 
 BIN_DIR = Path(__file__).resolve().parent
 if str(BIN_DIR) not in sys.path:
@@ -337,6 +360,83 @@ class CfukHermesBrainTests(unittest.TestCase):
         mcr.BOT_SENT_HISTORY.append(("heading back", mcr.time.time()))
         self.assertTrue(mcr.is_bot_echo("yeah heading back now"))
         mcr.BOT_SENT_HISTORY.clear()
+
+    def test_mc_and_brain_default_neon_low_and_hydrogen_medium_fallback(self):
+        import types
+        import mc_chat_responder as mcr
+
+        endpoints = [(url, model) for url, model, _ in mcr.FAST_BRIDGE_ENDPOINTS]
+        self.assertEqual(
+            endpoints[:3],
+            [
+                ("https://aistudio.hh18.dpdns.org/v1/chat/completions", "gemini-4-hydrogen-low"),
+                ("https://aistudio.hh18.dpdns.org/v1/chat/completions", "gemini-4-neon-low"),
+                ("http://127.0.0.1:8007/v1/chat/completions", "gemini-4-hydrogen-medium"),
+            ],
+        )
+
+        captured = {}
+
+        class _FakeAgent:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        fake_cfg_mod = types.ModuleType("hermes_cli.config")
+        setattr(fake_cfg_mod, "load_config_readonly", lambda: {"model": {"api_key": "k"}})
+        fake_fb_mod = types.ModuleType("hermes_cli.fallback_config")
+        setattr(
+            fake_fb_mod,
+            "get_fallback_chain",
+            lambda _cfg: [
+                {"provider": "agy-gateway", "model": "gemini-4-hydrogen-xhigh"},
+                {"provider": "aistudio2api", "model": "gemini-4-hydrogen-high"},
+            ],
+        )
+        fake_rp_mod = types.ModuleType("hermes_cli.runtime_provider")
+        setattr(
+            fake_rp_mod,
+            "resolve_runtime_provider",
+            lambda **kw: {
+                "provider": kw["requested"],
+                "base_url": kw["explicit_base_url"],
+                "api_key": "k",
+                "api_mode": "chat_completions",
+            },
+        )
+        fake_state_mod = types.ModuleType("hermes_state")
+        setattr(fake_state_mod, "SessionDB", lambda: object())
+        fake_run_mod = types.ModuleType("run_agent")
+        setattr(fake_run_mod, "AIAgent", _FakeAgent)
+
+        sess = brain.CfukHermesSession(
+            persona="roshrak",
+            db_path=self.db_path,
+            state_dir=self.root / "state",
+        )
+        with patch.object(sess, "register_cfuk_tools"), patch.dict(
+            sys.modules,
+            {
+                "hermes_cli": types.ModuleType("hermes_cli"),
+                "hermes_cli.config": fake_cfg_mod,
+                "hermes_cli.fallback_config": fake_fb_mod,
+                "hermes_cli.runtime_provider": fake_rp_mod,
+                "hermes_state": fake_state_mod,
+                "run_agent": fake_run_mod,
+            },
+        ):
+            sess._build_agent()
+
+        self.assertEqual(captured["requested_provider"], "aistudio2api")
+        self.assertEqual(captured["model"], "gemini-4-hydrogen-low")
+        self.assertEqual(captured["reasoning_config"], {"enabled": True, "effort": "low"})
+        self.assertEqual(
+            captured["fallback_model"],
+            [
+                {"provider": "aistudio2api", "model": "gemini-4-neon-low"},
+                {"provider": "aistudio2api", "model": "gemini-4-hydrogen-medium"},
+                {"provider": "gemini-web2api", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
 
 
 if __name__ == "__main__":

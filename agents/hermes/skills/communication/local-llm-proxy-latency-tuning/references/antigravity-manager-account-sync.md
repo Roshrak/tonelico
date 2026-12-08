@@ -2,19 +2,16 @@
 
 ## 1. Fast Upgrade via Prebuilt Upstream Docker Image
 
-Avoid compiling the Rust backend from source inside `~/agm-docker` (~9 minutes). Upstream publishes multi-arch images to Docker Hub (`lbjlaq/antigravity-manager:v<X.Y.Z>`):
+Avoid compiling the Rust backend from source inside `~/agm-docker` (~9 minutes). Upstream publishes multi-arch images to Docker Hub (`lbjlaq/antigravity-manager:v<X.Y.Z>` and beta tags `v<X.Y.Z>-beta.<N>`):
 
 ```bash
-git -C ~/agm-docker/src fetch origin main --tags
-git -C ~/agm-docker/src checkout FETCH_HEAD
 docker pull lbjlaq/antigravity-manager:v<X.Y.Z>
-docker tag lbjlaq/antigravity-manager:v<X.Y.Z> antigravity-manager:<X.Y.Z>-local
-# Update image tag in ~/agm-docker/compose.yml to antigravity-manager:<X.Y.Z>-local
-docker compose -f ~/agm-docker/compose.yml up -d
+# Update image tag in /home/aesc/agm-docker/compose.yml and /home/aesc/tonelico/agents/antigravity-manager/compose.yml
+docker compose -f /home/aesc/agm-docker/compose.yml up -d
 curl -s http://127.0.0.1:8045/health
 ```
 
-Ensure `"enabled": true` is set under `"proxy"` in `~/.antigravity_tools/gui_config.json`.
+Ensure `"enabled": true` under `"proxy"` and `"auto_refresh": true` in `~/.antigravity_tools/gui_config.json`.
 
 ## 2. Headless OAuth Account Linking from `aistudio2api` Sessions
 
@@ -135,8 +132,32 @@ To package all `AIStudio2API` and `Antigravity Tools` accounts into a portable `
    - **Camoufox-Authenticated Accounts (`source.browser == "camoufox"`, no `1//0g...` token)**: Never place an Antigravity Tools `1//06...` OAuth token into `aistudio2api.oauth.refresh_token` (which causes `OAuthMultilogin` to fail with `HTTP 403 Forbidden`). Instead, verify the session via `POST https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard`, rotate `SIDCC` / `__Secure-1PSIDCC` / `__Secure-3PSIDCC` via `GET https://accounts.google.com/ServiceLogin?service=chromiumsync&sarp=1&continue=https%3A%2F%2Fwww.google.com%2F` (using a non-redirecting `HTTPRedirectHandler`), and set `expires = time.time() + 400 * 86400` on all persistent cookies in `storage-state.json`.
 
 2. **Antigravity Tools Sync (`Antigravity_Tools/`)**:
-   - Set `"priority": 1`, `"disabled": false`, and `"proxy_disabled": false` across all `PRO` accounts in `~/.antigravity_tools/accounts/*.json` and `~/.antigravity_tools/accounts.json`, then restart `antigravity-manager` (`docker restart antigravity-manager`).
+   - Stop `antigravity-manager` (`docker stop antigravity-manager`) before mutating disk files, assign unique sequential `"priority": 1..N` (never duplicate `priority: 1` or default `50`) and unique `device_profile` entries across all active accounts in `~/.antigravity_tools/accounts/*.json`, then `docker start antigravity-manager` and verify `http://127.0.0.1:8045/healthz`.
    - Generate `Antigravity_Tools/gui_import_tokens.json` as `[{"email": "<email>", "refresh_token": "<token.refresh_token>"}]` for 1-click GUI/Web import alongside `Antigravity_Tools/accounts.json`, `Antigravity_Tools/gui_config.json`, and `Antigravity_Tools/accounts/*.json`.
 
 3. **Bundle Layout (`1_CAI_DAT_VAO_MAY_NAY.bat` + `2_GIA_HAN_TOKEN_400_NGAY.bat`)**:
    - Include `account.json`, `storage-state.json`, `runtime-state.json`, `catalog.json`, `camoufox-fingerprint.json`, and `spidermonkey-cache.json` under `AIStudio2API/auth/<email>/`, plus `AIStudio2API/auth/.chrome-meta/Last Version` (`138.0.7204.300`) and `AIStudio2API/.env.recommended` (`WAA_BACKEND=spidermonkey`, `UPSTREAM_CHANNELS=playground`, `ROUTING_STRATEGY=fill-first`, `FIRST_EVENT_HEDGE=auto`).
+
+## 4. Probing, Auditing & Toggling Accounts (`POST /api/proxy/test-model` & `toggle-proxy`)
+
+Cached `quota.models` entries in `GET /api/accounts` (`100%` quota) do **not** prove an account can run live inference—accounts can still fail live with `403 VALIDATION_REQUIRED` (`Verify your account to continue.`) or `404 Requested entity was not found`. Always verify with live inference probes:
+
+1. Authenticate all `/api/*` admin requests (`GET /api/accounts`, `GET /api/accounts/{id}/quota`, `POST /api/proxy/test-model`, `POST /api/accounts/{id}/toggle-proxy`) with `proxy.admin_password` from `/home/aesc/.antigravity_tools/gui_config.json` (`proxy.api_key` only authorizes `/v1/*` inference and returns `401` on admin routes).
+2. Probe each account directly with camelCase `targetAccountId` (not snake_case `target_account_id`) against every required model (e.g. `gemini-4-hydrogen-high` and `gemini-4-neon-high`) to test real CloudCode inference without changing pool state:
+   ```bash
+   curl -s -X POST http://127.0.0.1:8045/api/proxy/test-model \
+     -H "Authorization: Bearer <admin_password>" \
+     -H "Content-Type: application/json" \
+     -d '{"model":"gemini-4-hydrogen-high","targetAccountId":"<account-uuid>"}'
+   ```
+   Do not rely on `GET /api/accounts/{id}/quota` alone — quota checks return `200 OK` even while inference fails with `403` or `404`.
+3. Disable any active (`proxy_disabled: false`) account that fails live probes (e.g. `403` / `404`) via the proxy toggle endpoint rather than editing `accounts/*.json` by hand while the container is running; leave healthy `reserve_waterfall_standby` accounts in standby unless explicitly asked to activate them:
+   ```bash
+   curl -s -X POST "http://127.0.0.1:8045/api/accounts/<account-uuid>/toggle-proxy" \
+     -H "Authorization: Bearer <admin_password>" \
+     -H "Content-Type: application/json" \
+     -d '{"accountId":"<account-uuid>","enable":false,"reason":"unsupported_or_verification_required"}'
+   ```
+   Verify the updated `proxy_disabled` flags afterward with `GET /api/accounts`.
+4. If a probe returns `status: 403` with `reason: "VALIDATION_REQUIRED"`, extract `error` -> `details[].metadata.validation_url` (`https://accounts.google.com/v3/signin/continue?plt=...&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini...`). When no saved vault login or signed-in browser session exists for that account, send the fresh link to the user to complete Google's interactive verification in their browser.
+5. Once the user completes verification (reaching `auth_success_gemini`), re-run `POST /api/proxy/test-model` with the same `targetAccountId` — a `200` probe automatically clears `validation_blocked` and `proxy_disabled` in Antigravity Manager.

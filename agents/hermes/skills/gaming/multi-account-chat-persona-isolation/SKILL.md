@@ -18,10 +18,12 @@ metadata:
 
 ## Core Architectural Invariants
 
-### 1. Strict Corpus Partitioning
+### 1. Strict Corpus & Runtime Memory Partitioning
 - Never mix the main account's message history with the alt account's training or prompt data.
 - **Main Account**: Grounded strictly in the operator's personal speech archive (exact cadence, idiosyncrasies, specific vocabulary, and known player nicknames).
 - **Alt Account(s)**: Grounded strictly in the broader community corpus excluding the operator (e.g., 100k+ messages from all other server members).
+- **Shared FTS5 / RAG Filtering & Mutual Non-Recognition**: When both accounts access a unified guild/server memory store (`cfuk_memory.db` / live JSONL), exclude the other account's instance logs (`source != 'ingame:<other_instance>'`) and any messages mentioning the alt link or disguise keywords at query/snippet injection time, skip automatic FTS5/RAG pre-fetching whenever `is_forbidden_query(message, persona)` triggers so disguise probes cannot pull related rows into prompt context, and include explicit mutual non-recognition directives in BOTH main and alt system prompts (`"Treat <other_account> strictly as an unrelated stranger"`).
+- **Discord Bridge Handle Exclusion**: Never reply to messages matching your own account name over a Discord-to-game bridge (`<username#0000>` -> `s_clean == active_user.lower()`); record them into rolling context without triggering a public reply so dual voices never collide in chat.
 
 ### 2. Quantitative Linguistic Fingerprinting
 Analyze the two corpora across five distinct dimensions before authoring persona prompts:

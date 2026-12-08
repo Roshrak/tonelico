@@ -11,11 +11,9 @@ def test_unpinned_uses_cron_fallback_providers() -> None:
         ],
         "cron": {
             "model": "gemini-4-hydrogen-medium",
-            "model_provider": "aistudio2api",
+            "model_provider": "agy-gateway",
             "fallback_providers": [
-                {"provider": "agy-gateway", "model": "gemini-4-hydrogen-medium"},
-                {"provider": "aistudio2api", "model": "gemini-3.8-flash-high"},
-                {"provider": "agy-gateway", "model": "gemini-3.8-flash-high"},
+                {"provider": "aistudio2api", "model": "gemini-4-hydrogen-medium"},
             ],
         },
     }
@@ -24,9 +22,7 @@ def test_unpinned_uses_cron_fallback_providers() -> None:
     assert chain is not None, "Expected cron fallback chain for unpinned job"
     got = [(e["provider"], e["model"]) for e in chain]
     expected = [
-        ("agy-gateway", "gemini-4-hydrogen-medium"),
-        ("aistudio2api", "gemini-3.8-flash-high"),
-        ("agy-gateway", "gemini-3.8-flash-high"),
+        ("aistudio2api", "gemini-4-hydrogen-medium"),
     ]
     assert got == expected, f"Expected {expected}, got {got}"
 

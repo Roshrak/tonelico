@@ -260,3 +260,100 @@ test("agy_artifact recomputes hashes over stored bytes before returning data", a
     assert.equal(promptArtifact.hash_matches_metadata, true);
   } finally { await manager.shutdown(); }
 });
+
+test("DocumentManager applies per-client routing and fallbacks for claude, hermes, and other clients and stops when unavailable", async () => {
+  const sharedCatalog = [
+    "aistudio--gemini-4-neon-high",
+    "aistudio--gemini-4-hydrogen-high",
+    "aistudio--claude-opus-9-0-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-hydrogen-xhigh",
+    "claude-opus-5-5-high",
+    "claude-opus-6-0-high",
+    "claude-opus-4-6-thinking",
+    "claude-sonnet-4-6",
+  ];
+
+  function modelOf(job: RunnerJob): string {
+    const index = job.args.indexOf("--model");
+    return index >= 0 ? job.args[index + 1] : "";
+  }
+
+  const cases: Array<{ client: string; expectedChain: string[] }> = [
+    { client: "claude", expectedChain: ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"] },
+    { client: "hermes", expectedChain: ["claude-opus-6-0-high", "claude-opus-4-6-thinking"] },
+    { client: "codex", expectedChain: ["claude-opus-5-5-high", "claude-opus-4-6-thinking"] },
+  ];
+
+  for (const scenario of cases) {
+    const root = await temporaryDirectory();
+    const seenModels: string[] = [];
+    const succeed = succeedFromPrompt("coverage-check");
+    const runner = scriptedRunner(async (job) => {
+      const model = modelOf(job);
+      seenModels.push(model);
+      if (seenModels.length === 1) {
+        return { state: "failed", failureReason: "quota_exhausted", errorMessage: `quota exhausted on ${model}`, exitCode: 1, usage: { total_tokens: 1 } };
+      }
+      return await succeed(job);
+    });
+    const manager = new DocumentManager({ config: loadConfig({ client: scenario.client, root, modelIds: sharedCatalog }), runner });
+    try {
+      const status = await manager.status() as any;
+      assert.equal(status.document_engine.model_routing_policy.version, "model-routing-v11");
+      assert.equal(status.document_engine.model_routing_policy.client, scenario.client);
+      assert.deepEqual(status.document_engine.model_routing_policy.tiers.fast, scenario.expectedChain);
+
+      const { collectionId, scopeId } = await seedCollection(manager, root);
+      const started = await manager.delegate({
+        title: `${scenario.client} doc fallback`,
+        collection_id: collectionId,
+        scope_id: scopeId,
+        role: "coverage-check",
+        objective: "Cơ chế first-line",
+        tier: "fast",
+        force_worker: true,
+      }) as any;
+      const done = await waitForTerminal(manager, started.run_id);
+      assert.equal(done.state, "ready_for_commander", done.error);
+      assert.equal(done.selected_model, scenario.expectedChain[1]);
+      assert.equal(done.fallback_used, true);
+      assert.equal(done.fallback_reason, "quota_fallback");
+      assert.deepEqual(done.routing_decision?.candidate_chain, scenario.expectedChain);
+      assert.deepEqual(seenModels, scenario.expectedChain);
+      assert.ok(!seenModels.some((model) => /aistudio--|sonnet/i.test(model)));
+    } finally {
+      await manager.shutdown();
+    }
+  }
+
+  // Unavailable allowed models stop cleanly without invoking disallowed/aistudio-- models
+  const unavailableRoot = await temporaryDirectory();
+  const unavailableRunner = scriptedRunner(succeedFromPrompt("coverage-check"));
+  const unavailableManager = new DocumentManager({
+    config: loadConfig({
+      client: "claude",
+      root: unavailableRoot,
+      modelIds: ["aistudio--gemini-4-neon-high", "claude-opus-5-5-high", "claude-opus-4-6-thinking"],
+    }),
+    runner: unavailableRunner,
+  });
+  try {
+    const { collectionId, scopeId } = await seedCollection(unavailableManager, unavailableRoot);
+    const started = await unavailableManager.delegate({
+      title: "claude unavailable",
+      collection_id: collectionId,
+      scope_id: scopeId,
+      role: "coverage-check",
+      objective: "Cơ chế first-line",
+      tier: "fast",
+      force_worker: true,
+    }) as any;
+    const failed = await waitForTerminal(unavailableManager, started.run_id);
+    assert.equal(failed.state, "failed");
+    assert.match(String(failed.error || ""), /No policy-approved model is available for client claude/);
+    assert.equal(unavailableRunner.calls, 0);
+  } finally {
+    await unavailableManager.shutdown();
+  }
+});

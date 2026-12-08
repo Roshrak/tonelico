@@ -1,14 +1,14 @@
 ---
 name: systematic-debugging
 description: "4-phase root cause debugging: understand bugs before fixing."
-version: 1.1.0
-author: Hermes Agent (adapted from obra/superpowers)
+version: 1.2.0
+author: "Hermes Agent (adapted from obra/superpowers + Matt Pocock mattpocock/skills diagnosing-bugs)"
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
   hermes:
-    tags: [debugging, troubleshooting, problem-solving, root-cause, investigation]
-    related_skills: [test-driven-development, subagent-driven-development]
+    tags: [debugging, troubleshooting, problem-solving, root-cause, investigation, feedback-loop]
+    related_skills: [test-driven-development, subagent-driven-development, improve-codebase-architecture]
 ---
 
 # Systematic Debugging
@@ -34,6 +34,11 @@ If you haven't completed Phase 1, you cannot propose fixes.
 The feedback loop is the debugging work. Before reading code to build a theory, create or identify a **tight** command that can go red on the user's exact symptom and green when the bug is fixed. A tight loop is fast, deterministic, agent-runnable, and specific enough to catch this bug — not merely "doesn't crash".
 
 When a clean repro is hard, spend disproportionate effort building the loop. Guessing without a red-capable loop is the failure mode this skill exists to prevent.
+
+**Domain & Redaction Discipline:**
+- Read `GLOSSARY.md` and `docs/adr/` (if present) before exploring so hypotheses and repro harnesses use canonical domain language.
+- **Redact every secret first:** Write `<REDACTED>` in place of API keys, tokens, cookies, or passwords in commands, outputs, and captured artifacts. Build loops against env vars so credentials stay in the environment.
+- For human-in-the-loop last-resort loops, copy `scripts/hitl-loop.template.sh` to `/home/aesc/.hermes/cache/scratch/` (`$TMPDIR`) and drive structured `step`/`capture` prompts.
 
 ## When to Use
 
@@ -268,12 +273,12 @@ If the user is present, show the ranked list before testing. They may have domai
 
 **Fix the root cause, not the symptom:**
 
-### 1. Create Failing Test Case
+### 1. Create Failing Test Case (At the Right Seam)
 
-- Simplest possible reproduction
-- Automated test if possible
-- MUST have before fixing
-- Use the `test-driven-development` skill
+- Turn the minimized repro into a failing test at a **correct seam** (an interface that exercises the real bug pattern as it occurs at the call site).
+- If the only available seam is too shallow (e.g., a unit test that mocks away the interaction where the bug lives), **that absence of a seam is itself a finding**: note it and recommend `improve-codebase-architecture` to deepen the module.
+- MUST watch the test fail before applying the fix (use `test-driven-development`).
+- After the fix passes, remove all `[DEBUG-...]` instrumentation (`search_files(pattern="\\[DEBUG-", path=".")`), delete throwaway harnesses in `$TMPDIR`, and record the confirmed hypothesis in the commit message.
 
 ### 2. Implement Single Fix
 

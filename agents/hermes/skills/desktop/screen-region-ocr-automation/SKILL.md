@@ -21,9 +21,10 @@ metadata:
 - `vision_analyze`: Inspects the captured PNG visually with optional pixel region cropping.
 
 ## Procedure
-1. Ensure the target window is visible/focused via `cu_focus_window`.
-2. Call `cu_screenshot_ocr` (or `cu_take_screenshot` + `vision_analyze` for visual layout/icons).
-3. Ground your next GUI click or keystroke in the exact extracted coordinates/text.
+1. First check whether `cu desktop windows`, `cu desktop state`, app logs, or DOM (`cu browser text`/`eval`) can answer the question without ANY screenshot.
+2. If screen text is genuinely unreadable via IPC/logs, focus the target window (`cu desktop focus`) and run local OCR (`cu desktop screenshot <path> --window <title> --ocr` or `paddleocr`).
+3. Only call `vision_analyze` as an absolute last resort for non-text visual layout/icons — single serialized call, downscaled JPEG (`<=1280px`), strictly via `aistudio2api` (`https://aistudio.hh18.dpdns.org/v1`) or local `:8007` (NEVER `agy.hh18.dpdns.org`).
+4. Ground your next GUI click or keystroke in the exact extracted coordinates/text.
 
 ## Verification
 - Screenshot file exists in `/home/aesc/.hermes/cache/scratch/` and extracted OCR text is non-empty.

@@ -3,7 +3,7 @@
 { ... }:
 {
   nixos.plasma =
-    { pkgs, ... }:
+    { lib, pkgs, ... }:
 
     let
       # Super+Shift/Ctrl+H/J/K/L nudges the active window (80 px per press). KWin has no built-in
@@ -77,7 +77,10 @@
 
       # Plasma's lock screen authenticates via PAM service "kde", which only
       # exists when SDDM is enabled. Provide it so kscreenlocker works under greetd.
-      security.pam.services.kde = { };
+      security.pam.services.kde = {
+        kwallet.enable = lib.mkForce false;
+      };
+      systemd.user.services.plasma-kwallet-pam.enable = lib.mkForce false;
 
       # DrKonqi's package socket is available to the lingering user manager even
       # at the greeter. Its GUI launcher otherwise crashes while reporting a

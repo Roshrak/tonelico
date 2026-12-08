@@ -977,20 +977,18 @@ class CfukHermesSession:
             cfg = load_config_readonly()
             model_cfg = cfg.get("model") or {}
             req_model = "gemini-4-hydrogen-low"
-            req_provider = "agy-gateway"
-            req_base_url = "https://agy.hh18.dpdns.org/v1"
+            req_provider = "aistudio2api"
+            req_base_url = "https://aistudio.hh18.dpdns.org/v1"
             runtime = resolve_runtime_provider(
                 requested=req_provider,
                 explicit_api_key=model_cfg.get("api_key"),
                 explicit_base_url=req_base_url,
             )
-            cfg_fb = get_fallback_chain(cfg) or []
             fb_chain: list[dict[str, Any]] = [
-                {"provider": "aistudio2api", "model": "gemini-4-hydrogen-low"},
+                {"provider": "aistudio2api", "model": "gemini-4-neon-low"},
+                {"provider": "aistudio2api", "model": "gemini-4-hydrogen-medium"},
+                {"provider": "gemini-web2api", "model": "gemini-4-hydrogen-medium"},
             ]
-            for entry in cfg_fb:
-                if isinstance(entry, dict) and entry not in fb_chain:
-                    fb_chain.append(entry)
 
             sdb = SessionDB()
             agent = AIAgent(
@@ -1000,6 +998,7 @@ class CfukHermesSession:
                 provider=runtime.get("provider") or req_provider,
                 api_mode=runtime.get("api_mode") or "chat_completions",
                 requested_provider=req_provider,
+                reasoning_config={"enabled": True, "effort": "low"},
                 fallback_model=fb_chain or None,  # type: ignore[arg-type]
                 enabled_toolsets=["web"],
                 max_iterations=self.max_iterations,

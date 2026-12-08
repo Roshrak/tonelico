@@ -293,42 +293,44 @@ hermes_env_path() {
 
 post_services() {
   step "Hermes Python environment link"
-  local env_path
+  local env_path pkg_path hermes_target
   env_path="$(hermes_env_path || true)"
   if [ -z "$env_path" ]; then
     record FAIL "could not locate the Hermes Python environment (is 'hermes' on PATH?)"
     return 0
   fi
+  hermes_target="$(readlink -f "$(command -v hermes 2>/dev/null || true)" 2>/dev/null || true)"
+  pkg_path="$(grep -oE '/nix/store/[a-z0-9]{32}-hermes-agent-[^/"'"'"' ]+' "$hermes_target" 2>/dev/null | head -n1 || true)"
+  [ -n "$pkg_path" ] || pkg_path="${hermes_target%/bin/*}"
   mkdir -p "$HOME/.local/share/nix-roots"
   ln -sfn "$env_path" "$HOME/.local/share/nix-roots/hermes-agent-env"
+  ln -sfn "$pkg_path" "$HOME/.local/share/nix-roots/hermes-agent-pkg"
   record PASS "nix-roots/hermes-agent-env -> $env_path"
 
   step "systemd user services"
   mkdir -p "$HOME/.config/systemd/user"
-  local u
-  for u in aistudio2api.service aistudio2api-watchdog.service aistudio2api-watchdog.timer \
-           argon-quota-router.service argon-quota-router.timer \
-           hermes-memory-guard.path hermes-memory-guard.service hermes-memory-guard.timer \
-           agy-telegram.service; do
-    [ -f "$REPO/agents/systemd/$u" ] && install -m 644 "$REPO/agents/systemd/$u" "$HOME/.config/systemd/user/$u"
+  local u base
+  for u in "$REPO"/agents/systemd/*.{service,timer,path}; do
+    [ -f "$u" ] || continue
+    base="$(basename "$u")"
+    [ "$base" = "hermes-gateway.service" ] && continue
+    install -m 644 "$u" "$HOME/.config/systemd/user/$base"
   done
-  sed "s#@HERMES_ENV@#$env_path#g" "$REPO/agents/systemd/hermes-gateway.service" > "$HOME/.config/systemd/user/hermes-gateway.service"
+  sed -e "s#@HERMES_ENV@#$env_path#g" -e "s#@HERMES_PKG@#$pkg_path#g" \
+    "$REPO/agents/systemd/hermes-gateway.service" > "$HOME/.config/systemd/user/hermes-gateway.service"
   if systemctl --user daemon-reload 2>/dev/null; then
     systemctl --user enable --now hermes-memory-guard.path hermes-memory-guard.timer \
-      aistudio2api-watchdog.timer argon-quota-router.timer 2>&1 | sed 's/^/    /' >&2 || true
+      ocr-inbox.path keep-portrait.service rotate-monitor-hotkey.service 2>&1 | sed 's/^/    /' >&2 || true
   fi
   if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] && ! grep -q '^TELEGRAM_BOT_TOKEN=' "$HOME/.hermes/.env" 2>/dev/null; then
     record SKIP "Telegram services (no bot token configured)"
     return 0
   fi
   if systemctl --user daemon-reload 2>/dev/null; then
-    systemctl --user enable --now hermes-gateway.service agy-telegram.service 2>&1 | sed 's/^/    /' >&2 || true
+    systemctl --user enable --now hermes-gateway.service 2>&1 | sed 's/^/    /' >&2 || true
     sleep 3
-    local svc
-    for svc in hermes-gateway agy-telegram; do
-      if systemctl --user is-active --quiet "$svc.service"; then record PASS "$svc.service is active"
-      else record FAIL "$svc.service is not active (journalctl --user -u $svc)"; fi
-    done
+    if systemctl --user is-active --quiet hermes-gateway.service; then record PASS "hermes-gateway.service is active"
+    else record FAIL "hermes-gateway.service is not active (journalctl --user -u hermes-gateway)"; fi
   else
     record FAIL "no systemd user session; log in graphically and re-run"
   fi

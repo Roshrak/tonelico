@@ -68,15 +68,15 @@ export function loadConfig(overrides: Partial<ControlConfig> = {}): ControlConfi
     contextBudgets:
       overrides.contextBudgets ||
       { fast: 3600, reasoning: 9600, expert: 14400 },
-    concurrency: overrides.concurrency || { fast: 3, reasoning: 1, expert: 1 },
-    globalConcurrency: overrides.globalConcurrency ?? positiveInteger("AGY_CONTROL_GLOBAL_CONCURRENCY", 4),
+    concurrency: overrides.concurrency || { fast: 8, reasoning: 4, expert: 4 },
+    globalConcurrency: overrides.globalConcurrency ?? positiveInteger("AGY_CONTROL_GLOBAL_CONCURRENCY", 12),
     maxPatchBytes: overrides.maxPatchBytes ?? positiveInteger("AGY_CONTROL_MAX_PATCH_BYTES", 2 * 1024 * 1024),
     maxLogBytes: overrides.maxLogBytes ?? positiveInteger("AGY_CONTROL_MAX_LOG_BYTES", 256 * 1024),
     artifactRetentionDays: overrides.artifactRetentionDays ?? positiveInteger("AGY_CONTROL_ARTIFACT_RETENTION_DAYS", 30),
     modelIds: overrides.modelIds ?? [...new Set((process.env.AGY_CONTROL_MODELS || "").split(",").map((item) => item.trim()).filter((item) => /^[a-z0-9][a-z0-9._-]*$/i.test(item)))],
-    orchestrationMaxTasks: overrides.orchestrationMaxTasks ?? positiveInteger("AGY_CONTROL_MAX_WORKFLOW_TASKS", 32),
-    orchestrationMaxParallel: overrides.orchestrationMaxParallel ?? positiveInteger("AGY_CONTROL_MAX_WORKFLOW_PARALLEL", 4),
-    orchestrationMaxDepth: overrides.orchestrationMaxDepth ?? positiveInteger("AGY_CONTROL_MAX_WORKFLOW_DEPTH", 3),
+    orchestrationMaxTasks: overrides.orchestrationMaxTasks ?? positiveInteger("AGY_CONTROL_MAX_WORKFLOW_TASKS", 128),
+    orchestrationMaxParallel: overrides.orchestrationMaxParallel ?? positiveInteger("AGY_CONTROL_MAX_WORKFLOW_PARALLEL", 16),
+    orchestrationMaxDepth: overrides.orchestrationMaxDepth ?? positiveInteger("AGY_CONTROL_MAX_WORKFLOW_DEPTH", 8),
     orchestrationMaxAttempts: overrides.orchestrationMaxAttempts ?? positiveInteger("AGY_CONTROL_MAX_WORKFLOW_ATTEMPTS", 3)
   };
 }

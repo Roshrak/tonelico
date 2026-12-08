@@ -112,9 +112,9 @@ const workflowTaskSchema = z.object({
   tier: z.enum(["auto", "fast", "reasoning", "expert"]).optional(), delegation_mode: z.enum(["automatic", "user_requested"]).optional(), workspace_mode: z.enum(["auto", "git", "snapshot"]).optional(), timeout_seconds: z.number().int().min(10).max(3600).optional(), token_budget: z.number().int().min(500).max(100000).optional(), depends_on: z.array(z.string().regex(/^[a-zA-Z0-9._-]{1,80}$/)).optional(), priority: z.number().int().min(-100).max(100).optional(), max_attempts: z.number().int().min(1).max(10).optional()
 }).strict();
 const workflowStartSchema = z.object({
-  repo_root: z.string().min(1), title: z.string().min(1), objective: z.string().optional(), shared_context: z.string().optional(), tasks: z.array(workflowTaskSchema).min(1).max(32), max_parallel: z.number().int().min(1).max(16).optional(), max_depth: z.number().int().min(0).max(8).optional(), continue_on_failure: z.boolean().optional()
+  repo_root: z.string().min(1), title: z.string().min(1), objective: z.string().optional(), shared_context: z.string().optional(), tasks: z.array(workflowTaskSchema).min(1).max(128), max_parallel: z.number().int().min(1).max(16).optional(), max_depth: z.number().int().min(0).max(8).optional(), continue_on_failure: z.boolean().optional()
 }).strict();
-const workflowAddSchema = z.object({ workflow_id: z.string().min(1), parent_task_id: z.string().regex(/^[a-zA-Z0-9._-]{1,80}$/).optional(), tasks: z.array(workflowTaskSchema).min(1).max(32) }).strict();
+const workflowAddSchema = z.object({ workflow_id: z.string().min(1), parent_task_id: z.string().regex(/^[a-zA-Z0-9._-]{1,80}$/).optional(), tasks: z.array(workflowTaskSchema).min(1).max(128) }).strict();
 const workflowTaskControlSchema = z.object({ workflow_id: z.string().min(1), task_id: z.string().min(1) }).strict();
 const workflowPrioritySchema = z.object({ workflow_id: z.string().min(1), task_id: z.string().min(1), priority: z.number().int().min(-100).max(100) }).strict();
 const workflowIdSchema = z.object({ workflow_id: z.string().min(1) }).strict();

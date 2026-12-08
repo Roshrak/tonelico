@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/etc/profiles/per-user/aesc/bin:/home/aesc/.nix-profile/bin:/home/aesc/.local/bin:${PATH:-}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+
+URL="http://127.0.0.1:8007/"
+SERVICE="gemini-web2api.service"
+NO_OPEN=0
+
+while (($# > 0)); do
+  case "$1" in
+    --no-open)
+      NO_OPEN=1
+      shift
+      ;;
+    *)
+      printf 'Usage: %s [--no-open]\n' "$0" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if ! systemctl --user is-active --quiet "$SERVICE"; then
+  systemctl --user start "$SERVICE" >/dev/null 2>&1 || true
+fi
+
+ready=0
+for _ in $(seq 1 40); do
+  if ss -tlnH sport = :8007 | grep -Eq '(127\.0\.0\.1|0\.0\.0\.0|\*|\[::1\]|\[::\]):8007([[:space:]]|$)'; then
+    ready=1
+    break
+  fi
+  sleep 0.25
+done
+
+if ((ready == 0)); then
+  printf 'Timed out waiting for %s on 127.0.0.1:8007\n' "$SERVICE" >&2
+  exit 1
+fi
+
+if ((NO_OPEN == 0)); then
+  nohup librewolf "$URL" >/dev/null 2>&1 &
+fi

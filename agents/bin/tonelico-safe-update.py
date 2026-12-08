@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -32,10 +33,24 @@ def get_ram_free() -> str:
     return "unknown"
 
 
+def active_gen_info() -> tuple[str, str, str]:
+    current_link = subprocess.check_output(
+        ["readlink", "/nix/var/nix/profiles/system"], text=True
+    ).strip()
+    m = re.fullmatch(r"system-(\d+)-link", current_link)
+    if not m:
+        return current_link, "unknown", "previous"
+    num = int(m.group(1))
+    return current_link, str(num), f"system-{max(1, num - 1)}-link"
+
+
 def main() -> int:
     start_ts = time.time()
     log_path = Path("/home/aesc/.hermes/cache/scratch/safe-update.log")
-    out_link = Path("/home/aesc/.local/share/nix-roots/pending-system-build")
+    roots_dir = Path("/home/aesc/.local/share/nix-roots")
+    out_link = roots_dir / "pending-system-build"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    roots_dir.mkdir(parents=True, exist_ok=True)
 
     drv = subprocess.check_output(
         [
@@ -43,12 +58,12 @@ def main() -> int:
             "eval",
             "--no-write-lock-file",
             "--raw",
-            "path:/etc/nixos#nixosConfigurations.tonelico-nix.config.system.build.toplevel.drvPath",
+            "path:/etc/nixos#nixosConfigurations.tonelico.config.system.build.toplevel.drvPath",
         ],
         text=True,
     ).strip()
     subprocess.run(
-        ["ln", "-sfn", drv, "/home/aesc/.local/share/nix-roots/pending-system-drv"],
+        ["ln", "-sfn", drv, str(roots_dir / "pending-system-drv")],
         check=False,
     )
 
@@ -63,9 +78,9 @@ def main() -> int:
                 "--cores",
                 "4",
                 "--flake",
-                "path:/etc/nixos#tonelico-nix",
+                "path:/etc/nixos#tonelico",
             ],
-            cwd="/home/aesc/.local/share/nix-roots",
+            cwd=str(roots_dir),
             stdout=logf,
             stderr=subprocess.STDOUT,
             text=True,
@@ -81,9 +96,9 @@ def main() -> int:
                 tail_line = "downloading/building..."
                 try:
                     lines = [
-                        l.strip()
-                        for l in log_path.read_text(errors="ignore").splitlines()
-                        if l.strip()
+                        line.strip()
+                        for line in log_path.read_text(errors="ignore").splitlines()
+                        if line.strip()
                     ]
                     if lines:
                         tail_line = lines[-1][:120]
@@ -101,7 +116,7 @@ def main() -> int:
         send_tg(f"⚠️ **NixOS Build exited with code {rc}**. Check `{log_path}`.")
         return rc
 
-    res_link = Path("/home/aesc/.local/share/nix-roots/result")
+    res_link = roots_dir / "result"
     built_system = str(res_link.resolve())
     subprocess.run(["ln", "-sfn", built_system, str(out_link)], check=False)
 
@@ -128,19 +143,22 @@ def main() -> int:
         check=True,
     )
 
-    subprocess.run(["git", "-C", "/etc/nixos", "add", "-A"], check=False)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            "/etc/nixos",
-            "commit",
-            "-m",
-            "Fast zero-heavy-compile NixOS update (Gen 181)",
-        ],
-        check=False,
-    )
-    subprocess.run(["/home/aesc/tonelico/export.sh"], check=False)
+    current_gen, gen_num, prev_gen = active_gen_info()
+
+    if Path("/etc/nixos/.git").exists():
+        subprocess.run(["git", "-C", "/etc/nixos", "add", "-A"], check=False)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                "/etc/nixos",
+                "commit",
+                "-m",
+                f"NixOS update (Gen {gen_num})",
+            ],
+            check=False,
+        )
+    subprocess.run(["/home/aesc/tonelico/export.sh"], check=True)
     subprocess.run(["git", "-C", "/home/aesc/tonelico", "add", "-A"], check=False)
     subprocess.run(
         [
@@ -149,7 +167,7 @@ def main() -> int:
             "/home/aesc/tonelico",
             "commit",
             "-m",
-            "Sync post-switch NixOS Generation 181 state",
+            f"Sync post-switch NixOS Generation {gen_num} state",
         ],
         check=False,
     )
@@ -160,13 +178,10 @@ def main() -> int:
     subprocess.run(["/home/aesc/.local/bin/hermes-memory-guard"], check=False)
 
     mins = int((time.time() - start_ts) // 60)
-    current_gen = subprocess.check_output(
-        ["readlink", "/nix/var/nix/profiles/system"], text=True
-    ).strip()
     send_tg(
         f"✅ **NixOS Update Complete ({mins}m total)**\n"
         f"- **Active Generation**: `{current_gen}` (`{built_system}`)\n"
-        f"- **Fallback Preserved**: `system-180-link`\n"
+        f"- **Fallback Preserved**: `{prev_gen}`\n"
         f"- **GitHub (`Roshrak/tonelico`)**: Synced & pushed"
     )
     return 0

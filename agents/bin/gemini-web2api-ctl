@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+UNIT="gemini-web2api.service"
+URL="http://127.0.0.1:8007/v1/models"
+
+usage() {
+  printf 'Usage: %s <start|stop|status>\n' "${0##*/}" >&2
+  exit 2
+}
+
+is_up() {
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$URL" 2>/dev/null || true)"
+  [[ "$code" == "200" || "$code" == "401" || "$code" == "403" ]]
+}
+
+case "${1:-}" in
+  start)
+    systemctl --user start "$UNIT"
+    for _ in $(seq 1 30); do
+      if is_up; then
+        printf 'gemini-web2api (:8007) ready\n'
+        exit 0
+      fi
+      if ! systemctl --user is-active --quiet "$UNIT"; then
+        printf 'gemini-web2api (:8007) failed to start\n' >&2
+        exit 1
+      fi
+      sleep 0.25
+    done
+    printf 'gemini-web2api (:8007) timed out waiting for readiness\n' >&2
+    exit 1
+    ;;
+  stop)
+    systemctl --user stop "$UNIT"
+    printf 'gemini-web2api (:8007) stopped\n'
+    ;;
+  status)
+    systemctl --user is-active "$UNIT"
+    ;;
+  *)
+    usage
+    ;;
+esac

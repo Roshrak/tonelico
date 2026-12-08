@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_DIR="${HOME}/gemini-web2api"
+VENV_PY="${HOME}/.venvs/gemini-web2api/bin/python"
+CONFIG_BASE="${HOME}/.config/gemini-web2api"
+STATE_DIR="${HOME}/.local/state/gemini-web2api"
+
+usage() {
+  printf 'Usage: %s <start|stop|status> <N|all>\n' "${0##*/}" >&2
+  exit 2
+}
+
+ensure_state_dir() {
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR"
+}
+
+read_pid() {
+  local pid_file="$1"
+  local pid=""
+  [[ -f "$pid_file" ]] || return 1
+  IFS= read -r pid < "$pid_file" || true
+  if [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 )); then
+    printf '%s\n' "$pid"
+    return 0
+  fi
+  return 1
+}
+
+is_running() {
+  local pid="$1"
+  kill -0 "$pid" 2>/dev/null
+}
+
+is_ours() {
+  local pid="$1"
+  local n="$2"
+  local cmdline=""
+  [[ -r "/proc/${pid}/cmdline" ]] || return 1
+  cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null)" || return 1
+  [[ "$cmdline" == *"gemini_web2api"* && "$cmdline" == *"/acct${n}/config.json"* ]]
+}
+
+discover_accounts() {
+  local mode="$1"
+  local -a nums=()
+  local path base
+
+  shopt -s nullglob
+  if [[ -d "$CONFIG_BASE" ]]; then
+    for path in "${CONFIG_BASE}"/acct*; do
+      [[ -d "$path" ]] || continue
+      base="${path##*/}"
+      if [[ "$base" =~ ^acct([0-9]+)$ ]]; then
+        nums+=("${BASH_REMATCH[1]}")
+      fi
+    done
+  fi
+
+  if [[ "$mode" != "start" && -d "$STATE_DIR" ]]; then
+    for path in "${STATE_DIR}"/acct*.pid; do
+      [[ -f "$path" ]] || continue
+      base="${path##*/}"
+      if [[ "$base" =~ ^acct([0-9]+)\.pid$ ]]; then
+        nums+=("${BASH_REMATCH[1]}")
+      fi
+    done
+  fi
+  shopt -u nullglob
+
+  if (( ${#nums[@]} > 0 )); then
+    printf '%s\n' "${nums[@]}" | sort -n -u
+  fi
+}
+
+start_one() {
+  local n="$1"
+  local acct_dir="${CONFIG_BASE}/acct${n}"
+  local config_file="${acct_dir}/config.json"
+  local cookie_file="${acct_dir}/cookie.json"
+  local pid_file="${STATE_DIR}/acct${n}.pid"
+  local log_file="${STATE_DIR}/acct${n}.log"
+  local existing_pid=""
+  local pid=""
+  local i
+
+  if existing_pid="$(read_pid "$pid_file")"; then
+    if is_running "$existing_pid"; then
+      if is_ours "$existing_pid" "$n"; then
+        printf 'acct%s: already running (pid %s)\n' "$n" "$existing_pid"
+        return 0
+      fi
+      rm -f "$pid_file"
+      printf 'acct%s: stale pidfile removed (pid %s not ours, not touched)\n' "$n" "$existing_pid"
+    fi
+  fi
+
+  if [[ ! -f "$cookie_file" ]]; then
+    printf 'acct%s: refused to start — missing cookie.json (%s)\n' "$n" "$cookie_file" >&2
+    return 1
+  fi
+
+  if [[ ! -f "$config_file" ]]; then
+    printf 'acct%s: refused to start — missing config.json (%s)\n' "$n" "$config_file" >&2
+    return 1
+  fi
+
+  if [[ ! -x "$VENV_PY" ]]; then
+    printf 'acct%s: refused to start — python executable not found (%s)\n' "$n" "$VENV_PY" >&2
+    return 1
+  fi
+
+  if [[ ! -d "$APP_DIR" ]]; then
+    printf 'acct%s: refused to start — app directory not found (%s)\n' "$n" "$APP_DIR" >&2
+    return 1
+  fi
+
+  ensure_state_dir
+  rm -f "$pid_file"
+
+  (
+    cd "$APP_DIR"
+    umask 077
+    export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/certs/ca-bundle.crt}"
+    exec nohup "$VENV_PY" -m gemini_web2api --config "$config_file" </dev/null >>"$log_file" 2>&1
+  ) &
+  pid=$!
+  disown "$pid" 2>/dev/null || true
+
+  (
+    umask 077
+    printf '%s\n' "$pid" > "$pid_file"
+  )
+
+  for ((i = 1; i <= 15; i++)); do
+    sleep 0.2
+    if ! is_running "$pid"; then
+      break
+    fi
+    if (( i >= 8 )) && is_ours "$pid" "$n"; then
+      printf 'acct%s: started (pid %s, log %s)\n' "$n" "$pid" "$log_file"
+      return 0
+    fi
+  done
+
+  rm -f "$pid_file"
+  printf 'acct%s: failed to start, see %s\n' "$n" "$log_file" >&2
+  return 1
+}
+
+stop_one() {
+  local n="$1"
+  local pid_file="${STATE_DIR}/acct${n}.pid"
+  local pid=""
+  local i
+
+  if [[ ! -f "$pid_file" ]]; then
+    printf 'acct%s: not running\n' "$n"
+    return 0
+  fi
+
+  if ! pid="$(read_pid "$pid_file")"; then
+    rm -f "$pid_file"
+    printf 'acct%s: removed invalid pidfile\n' "$n" >&2
+    return 1
+  fi
+
+  if ! is_running "$pid"; then
+    rm -f "$pid_file"
+    printf 'acct%s: not running (removed stale pidfile %s)\n' "$n" "$pid"
+    return 0
+  fi
+
+  if ! is_ours "$pid" "$n"; then
+    rm -f "$pid_file"
+    printf 'acct%s: stale pidfile removed (pid %s not ours, not touched)\n' "$n" "$pid"
+    return 0
+  fi
+
+  kill -TERM "$pid" 2>/dev/null || true
+
+  for ((i = 0; i < 25; i++)); do
+    if ! is_running "$pid"; then
+      break
+    fi
+    sleep 0.2
+  done
+
+  if is_running "$pid" && is_ours "$pid" "$n"; then
+    kill -KILL "$pid" 2>/dev/null || true
+    sleep 0.2
+  fi
+
+  if is_running "$pid" && is_ours "$pid" "$n"; then
+    printf 'acct%s: failed to stop pid %s\n' "$n" "$pid" >&2
+    return 1
+  fi
+
+  rm -f "$pid_file"
+  printf 'acct%s: stopped (pid %s)\n' "$n" "$pid"
+}
+
+status_one() {
+  local n="$1"
+  local pid_file="${STATE_DIR}/acct${n}.pid"
+  local pid=""
+
+  if pid="$(read_pid "$pid_file")"; then
+    if is_running "$pid"; then
+      if is_ours "$pid" "$n"; then
+        printf 'acct%s: running (pid %s)\n' "$n" "$pid"
+        return 0
+      fi
+      rm -f "$pid_file"
+      printf 'acct%s: stopped (stale pidfile removed; pid %s not ours, not touched)\n' "$n" "$pid"
+      return 1
+    fi
+    printf 'acct%s: stopped (stale pid %s)\n' "$n" "$pid"
+    return 1
+  fi
+
+  printf 'acct%s: stopped\n' "$n"
+  return 1
+}
+
+main() {
+  if (( $# != 2 )); then
+    usage
+  fi
+
+  local cmd="$1"
+  local target="$2"
+
+  case "$cmd" in
+    start|stop|status) ;;
+    *) usage ;;
+  esac
+
+  if [[ "$target" != "all" && ! "$target" =~ ^[0-9]+$ ]]; then
+    usage
+  fi
+
+  if [[ "$target" != "all" ]]; then
+    case "$cmd" in
+      start) start_one "$target" ;;
+      stop) stop_one "$target" ;;
+      status) status_one "$target" ;;
+    esac
+    return $?
+  fi
+
+  local -a accounts=()
+  local n rc=0
+  mapfile -t accounts < <(discover_accounts "$cmd")
+
+  if (( ${#accounts[@]} == 0 )); then
+    if [[ "$cmd" == "start" ]]; then
+      printf 'No accounts found under %s\n' "$CONFIG_BASE" >&2
+      return 1
+    fi
+    printf 'No accounts found\n'
+    return 0
+  fi
+
+  for n in "${accounts[@]}"; do
+    case "$cmd" in
+      start)
+        if ! start_one "$n"; then
+          rc=1
+        fi
+        ;;
+      stop)
+        if ! stop_one "$n"; then
+          rc=1
+        fi
+        ;;
+      status)
+        status_one "$n" || true
+        ;;
+    esac
+  done
+
+  return "$rc"
+}
+
+main "$@"

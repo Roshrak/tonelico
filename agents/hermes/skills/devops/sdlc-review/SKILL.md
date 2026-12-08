@@ -1,7 +1,7 @@
 ---
 name: sdlc-review
 description: Review Kanban handoffs and route verified outcomes.
-version: 1.1.0
+version: 1.2.0
 author: Jakub Wolniewicz (@frizikk) + Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
@@ -104,11 +104,22 @@ For non-code work:
 2. Check correctness, completeness, formatting, and provenance.
 3. Validate referenced URLs or external facts with the appropriate native tools when they affect the verdict.
 
+### 2b. Verification Gate & Evidence Discipline
+
+- **Verification matrix & observed records:** Track applicable gates (`build`, `lint`, `typecheck`, `unit/integration/e2e tests`, `generated artifacts/docs`, `static/security`, `diff hygiene`, `CI`). Never treat planned commands, stale runs, or handoff claims as proof. Record each observed run with verbatim command, source (`checkout`, `CI`, or `operator`), exit status, output summary, covered scope, freshness, and failure `origin` (`introduced`, `pre_existing`, or `unknown`). Escalate to full verification whenever the diff touches auth, secrets/config, schema/migrations, or payment/crypto regardless of diff size.
+- **Refusal triggers:** Never approve unlinked `TODO`/`FIXME`/stubs in changed code, unexplained suppressed tests, placeholder evidence (`TBD`, `works as expected`), proof claims lacking a named command output, or deleted trust-boundary checks/negative tests lacking a regression case proving the boundary still rejects invalid input.
+- **Failure attribution via clean merge-base run:** Assign every failing check an `origin` and cite whether it came from observation or diff-line inference:
+  - `introduced`: passes at merge-base, or failure points to a diff-added/changed line with no matching merge-base failure.
+  - `pre_existing`: ONLY when an observed run of the exact command fails identically at merge-base inside a clean detached worktree (`git worktree add --detach <tmp-dir> <merge-base>`, removed afterwards — never stash or modify the active tree) AND that failing run still exercised the changed area (an early import/collection abort leaves the check as missing evidence). Observed merge-base runs outrank diff-line inference.
+  - `unknown`: unverified at merge-base; treat merge-base verification as missing evidence.
+- **Requirement coverage map (when answering a spec, plan, or issue):** Keep existing `FR-###` / `SC-###` IDs (or assign stable doc-order IDs) and build a 3-column read-only table (`Requirement | Task / Diff Scope | Verifiable Evidence`). Distinguish explicit ID references from inferred mappings; a requirement mapped to work with `none` in Evidence (no command, test, or artifact that catches regression) is an open gap.
+- **Generated-artifact provenance:** Read generated paths ONLY from a repository-declared map (`CLAUDE.md`/`AGENTS.md`/`CONTRIBUTING.md`, codegen configs such as `buf.gen.yaml`/`sqlc.yaml`/`openapi-generator`, CI `--check`/`git diff --exit-code` steps, or lockfile/vendor rules). If none exists, record `map_not_declared` — never infer from `*.generated.*`, `gen/`, `dist/`, or `DO NOT EDIT` headers. For each touched declared path, record `path | source_of_truth | regenerate | gate (or no_gate) | declared_by`. Source + regenerated output changed together is valid; output changed without its source (outside cross-repo sources or generator bumps) is a defect. Provenance never replaces running the drift gate.
+
 ### 3. Choose one verdict
 
 #### Approve
 
-Approve only when the acceptance criteria are satisfied and the evidence is sufficient. Call:
+Approve only when all required checks pass, acceptance criteria have verifiable evidence, and no stale/missing gate or unresolved failure remains (never approve beside a failing required check). Call:
 
 ```text
 kanban_complete(
@@ -121,7 +132,7 @@ Include the exact checks that passed and any bounded caveat that does not block 
 
 #### Request changes
 
-Use this for specific, correctable defects. First record actionable findings:
+Use this for specific, correctable defects or `introduced` check failures. First record actionable findings:
 
 ```text
 kanban_comment(
@@ -142,7 +153,7 @@ State where the defect is, how it reproduces, why it violates the task, and what
 
 #### Escalate
 
-Use escalation only when the reviewer and implementer cannot resolve the problem without a human decision or external prerequisite:
+Use escalation when the reviewer and implementer cannot resolve the problem without a human decision or external prerequisite, or when a required check fails with `pre_existing` (proven in a clean detached merge-base worktree covering the change) or `unknown` origin (naming the missing merge-base run; never charge proven `pre_existing` failures to the implementer):
 
 ```text
 kanban_block(
@@ -171,9 +182,11 @@ Do not edit the implementation while acting as reviewer. Request changes and let
 Before submitting the verdict, confirm:
 
 - [ ] `kanban_show` was read for the current task and run.
-- [ ] Every acceptance criterion was mapped to evidence.
+- [ ] Every acceptance criterion (and `FR-###`/`SC-###` coverage row, if spec-backed) maps to concrete evidence.
+- [ ] Applicable verification-matrix checks ran fresh with verbatim commands/scopes recorded, and any failing check has an attributed `origin` (`introduced` / `pre_existing` via clean detached merge-base worktree / `unknown`).
+- [ ] Touched declared generated paths have provenance recorded (`map_not_declared` if none) and drift gates passed.
+- [ ] No unlinked stubs/TODOs, unexplained skipped tests, placeholder evidence, or unguarded trust-boundary deletions remain.
 - [ ] The actual deliverable was inspected.
-- [ ] Relevant focused checks were run or an explicit reason was recorded when execution was impossible.
 - [ ] Prior requested changes were re-tested on re-review.
 - [ ] Unrelated regressions and scope changes were considered.
 - [ ] The verdict uses exactly one terminal action.

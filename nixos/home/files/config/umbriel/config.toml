@@ -269,7 +269,8 @@ unfocused = "#45475a"
 "Mod+Shift+Space" = "window-toggle-floating"
 "Mod+Ctrl+F" = "window-set-primary-extent 1.0"
 "Mod+C" = "column-center"
-"Mod+P" = "window-toggle-pinned"
+"Mod+P" = { action = "spawn display-mode-menu", repeat = false }
+"Mod+Ctrl+P" = "window-toggle-pinned"
 "Mod+Shift+P" = "dpms-off"
 "Mod+Shift+Alt+M" = { action = "session-quit skip-confirmation", repeat = false }
 "Ctrl+Alt+Delete" = "session-quit"

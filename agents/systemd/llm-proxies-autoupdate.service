@@ -1,0 +1,8 @@
+[Unit]
+Description=Auto-update Antigravity Manager (:8045) and AIStudio2API (:2048)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/aesc/.local/bin/update-llm-proxies.sh

@@ -89,6 +89,29 @@ in
   # Device-specific units below check sysfs/DMI/CPU vendor before running, so
   # this host profile works on any future laptop or desktop without manual edits.
   boot.extraModulePackages = [ acerWmiBattery atkInfo ];
+  # The 2nd screen (bare 1920x1080@60Hz LCD on a Realtek RTK 0x1920 driver board,
+  # HDMI-A-1) drops its hot-plug line every few seconds. Force the connector
+  # enabled AND supply its native 256-byte EDID in firmware so cold boots or
+  # mid-flap probes never fall back to 1024x768 VESA modes.
+  hardware.display = {
+    edid.packages = [
+      (pkgs.runCommand "edid-rtk-hdmi-1080p" { } ''
+        mkdir -p "$out/lib/firmware/edid"
+        ${pkgs.coreutils}/bin/base64 -di > "$out/lib/firmware/edid/rtk-hdmi-1080p.bin" <<'EOF'
+        AP///////wBKiyAZgBAgGQAeAQOAAAB47O6Ro1RMmSYPUFQjCADRwLMAlQCBAGFARUCBQIHAAjqA
+        GHE4LUBYLCUAWMMQAAAeAAAA/AAACiAgICAgICAgICAgAAAA/wAACiAgICAgICAgICAgAAAA/QA4
+        P1RUEwAKICAgICAgAaMCAzLyTxAFBBMUH2xsbCdsbGxLTOIA1eMFwAAjCX8HgwEAAGcDDAAQADhI
+        5gYFAWlpTwI6gBhxOC1AWCwlAFjDEAAAHgEdgBhxHBYgWCwlAFjDEAAAngAAAAAAAAAAAAAAAAAA
+        AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAbg==
+        EOF
+        [ "$(${pkgs.coreutils}/bin/wc -c < "$out/lib/firmware/edid/rtk-hdmi-1080p.bin")" -eq 256 ]
+      '')
+    ];
+    outputs."HDMI-A-1" = {
+      edid = "rtk-hdmi-1080p.bin";
+      mode = "1920x1080@60e";
+    };
+  };
   boot.extraModprobeConfig = ''
     options acer-wmi-battery enable_health_mode=1
     options atk_info poll_interval_ms=30000
@@ -105,8 +128,13 @@ in
       RemainAfterExit = true;
       # Only Acer laptops with a battery have this firmware interface. Any other
       # machine skips the unit cleanly (exit 1 in ExecCondition is a skip).
+      # Use POSIX shell globbing instead of `compgen` (absent in non-interactive bash).
       ExecCondition = pkgs.writeShellScript "acer-wmi-battery-only-on-acer" ''
-        grep -qx 'Acer' /sys/class/dmi/id/sys_vendor && compgen -G '/sys/class/power_supply/BAT*' >/dev/null
+        grep -qx 'Acer' /sys/class/dmi/id/sys_vendor || exit 1
+        for b in /sys/class/power_supply/BAT*; do
+          [ -e "$b" ] && exit 0
+        done
+        exit 1
       '';
       # Extra modules live outside kmod's default /lib/modules on NixOS.
       ExecStart = pkgs.writeShellScript "load-acer-wmi-battery" ''

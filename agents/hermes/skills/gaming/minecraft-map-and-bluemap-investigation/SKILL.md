@@ -69,9 +69,31 @@ metadata:
    - Subsequent attributes follow sequentially: `normal\x00`, `color\x00`, `uv\x00`, `ao\x00`, `blocklight\x00`, `sunlight\x00`. Locate each by finding `b"<attr_name>\x00"`.
 4. Query target `tx, tz` tiles and check minimum/maximum Y levels to identify underground voids, shafts, bedrock basements, or modified structures without rendering the web browser.
 
+### 4. Remote 2D Low-Res Tile Scanning via BlueMap PNGs
+1. Fetch `/settings.json`, `/maps/<world>/settings.json`, and `/maps/<world>/live/markers.json` first to verify map IDs, `lowres` parameters (`tileSize`, `lodFactor`, `lodCount`), and any configured POI markers.
+2. Calculate tile coordinates for a given LOD (`lod >= 1`), where `blocks_per_px = lodFactor ** (lod - 1)` and `blocks_per_tile = tileSize * blocks_per_px` (typically `500` at `lod=1` and `2500` at `lod=2`):
+   ```
+   https://<domain>/maps/<world>/tiles/{lod}/x{tx}/z{tz}.png
+   ```
+   (`tx = X // blocks_per_tile`, `tz = Z // blocks_per_tile`).
+3. Decode raw PNG `IDAT` chunks using stdlib `zlib` + `struct` (applying PNG scanline unfiltering for filter types `0..4`) when `PIL`/Pillow is unavailable in the host Python environment.
+4. BlueMap low-res PNGs have double height (`height = 2 * tileSize`):
+   - **Top half (`0 .. tileSize - 1`)**: surface `(R, G, B)` block color.
+   - **Bottom half (`tileSize .. 2 * tileSize - 1`)**: packed elevation and light metadata. When `R <= 15` (sun/block light nibble), decode signed 16-bit surface Y as:
+     ```python
+     y = (G << 8) | B
+     if y >= 32768:
+         y -= 65536
+     ```
+     Pixels with `R > 15` encode non-standard/water/edge metadata flags rather than standard elevation.
+5. Scan across multiple scales (`lod=2` for wide-radius craters or terrain depressions, `lod=1` for block-accurate structures and color templates). Include interior-height variance and RGB signatures alongside pure `rimMin - centerY` thresholds so craters with buildings inside (whose roofs raise `centerY`) are not missed.
+
 ## Pitfalls
 - Do not pass offset 0 to `zlib.decompress` on `region.xaero` — it fails with `zlib.error: Error -2 while decompressing data: inconsistent stream header`. Always slice at offset 6 (`data[6:]`).
 - Tile coordinates in BlueMap URLs do not have digit-separating slashes (use `x{tx}/z{tz}.prbm.gz`, not `x/{tx}/z/{tz}`).
+- Do not decode BlueMap low-res height metadata as `(R << 8) | G` or ignore `R > 15` flags — the bottom half stores signed 16-bit Y in `(G << 8) | B` only when `R <= 15`; misaligning bytes yields impossible `Y > 3000` elevations.
+- Keep `vision_analyze` prompts short and focused when inspecting zoomed BlueMap tile renders — verbose multi-part prompts on dense pixel-grid images frequently hit the `420s` timeout.
+- Batch parallel `fetch()` calls with `Promise.all` (at most 10–15 pages per `js()` call) when scanning companion forum archives inside `browser_exec` because CDP `Runtime.evaluate` times out after `5s`; prefer `/api.php?action=query&list=search` over HTML scraping when a MediaWiki companion site exists.
 - PRBM position vertex data starts at fixed offset 20, not offset 23. Offset 8 is `b"position\x00"` (9 bytes, offsets 8..16), followed by 3 bytes of type/cardinality header (offsets 17..19). Unpacking at offset 23 misaligns IEEE floats and yields denormalized junk (`1e-39`). Always unpack position from offset 20.
 - BlueMap surface tiles only capture blocks visible from above or down to standard surface lighting. Deep underground rooms fully encased in solid bedrock or stone without light sources are omitted from surface tile meshes. Use client Xaero cave layer caches (`caves/<layer>/`) for deep underground verification.
 - In Xaero WorldMap cache directories, cave slices are indexed by integer layer numbers (`caves/<layer>/{rx}_{rz}.zip`). Layer 4 corresponds to standard surface elevations (Y ≈ 64..79), layer 3 covers upper underground (Y ≈ 48..63), layer 0 covers Y ≈ 0..15, and negative layers (`caves/-1..-4/`) cover deepslate void levels down to Y = -64. Always inspect specific cave layer folders when probing for subterranean vaults, bedrock rooms, or beds placed below surface terrain.

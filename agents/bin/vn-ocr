@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""
+NOTE: Thin compatibility wrapper that delegates OCR to `ocr-router`
+(/home/aesc/.local/bin/ocr-router). Prefer invoking `ocr-router` directly for
+new workflows.
+
+vn-ocr — Dedicated Vietnamese OCR CLI & Wayland Screen/Clipboard Tool
+Usage:
+  vn-ocr <file_or_dir> [--engine local|vision|hybrid] [--json] [-o <output_file>]
+  vn-ocr --region      (Interactive Wayland region screenshot -> Vietnamese OCR -> Clipboard)
+  vn-ocr --screen      (Full Wayland screen capture -> Vietnamese OCR -> Clipboard)
+  vn-ocr --clipboard   (OCR image from Wayland clipboard -> Vietnamese text to Clipboard)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List
+
+OCR_ROUTER_BIN = Path("/home/aesc/.local/bin/ocr-router")
+
+sys.path.insert(0, "/home/aesc/.local/lib")
+import vn_ocr  # noqa: E402
+
+ENGINE_TO_MODE = {
+    "local": "local",
+    "vision": "online",
+    "hybrid": "auto",
+}
+
+SUPPORTED_EXTS = {
+    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff",
+    ".docx", ".odt", ".txt", ".md",
+}
+
+
+def copy_to_clipboard(text: str) -> bool:
+    try:
+        subprocess.run(["wl-copy"], input=text, text=True, check=True, timeout=5)
+        return True
+    except Exception:
+        return False
+
+
+def notify_desktop(title: str, body: str) -> None:
+    try:
+        subprocess.run(["notify-send", "-a", "vn-ocr", title, body[:240]], check=False, timeout=5)
+    except Exception:
+        pass
+
+
+def capture_wayland_image(region: bool = False) -> Path:
+    tmp = tempfile.NamedTemporaryFile(prefix="vn-ocr-", suffix=".png", delete=False)
+    tmp.close()
+    out_path = Path(tmp.name)
+    env = os.environ.copy()
+    env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+    if region:
+        geom = subprocess.check_output(["slurp"], env=env, text=True).strip()
+        subprocess.run(["grim", "-g", geom, str(out_path)], env=env, check=True)
+    else:
+        subprocess.run(["grim", str(out_path)], env=env, check=True)
+    return out_path
+
+
+def capture_clipboard_image() -> Path:
+    tmp = tempfile.NamedTemporaryFile(prefix="vn-ocr-clip-", suffix=".png", delete=False)
+    tmp.close()
+    out_path = Path(tmp.name)
+    with out_path.open("wb") as f:
+        subprocess.run(["wl-paste", "--type", "image/png"], stdout=f, check=True)
+    return out_path
+
+
+def run_via_router(target_path: Path, engine: str) -> List[Dict[str, Any]]:
+    mode = ENGINE_TO_MODE.get(engine, "local")
+    with tempfile.TemporaryDirectory(prefix="vn-ocr-router-") as tmp_out:
+        cmd = [
+            str(OCR_ROUTER_BIN),
+            str(target_path),
+            "--mode",
+            mode,
+            "--copy",
+            "--output-root",
+            tmp_out,
+            "--json",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0 and not proc.stdout.strip():
+            raise RuntimeError((proc.stderr or f"ocr-router exited with {proc.returncode}").strip())
+        try:
+            router_items = json.loads(proc.stdout)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to parse ocr-router JSON output: {exc}\n{proc.stderr}") from exc
+
+        results: List[Dict[str, Any]] = []
+        for item in router_items:
+            if "error" in item:
+                raise RuntimeError(f"ocr-router error for {item.get('source_file', target_path)}: {item['error']}")
+            out_dir = Path(item["output_dir"])
+            meta = item.get("meta") or {}
+            src_file = Path(meta.get("source_file", str(target_path)))
+            txt_path = out_dir / "result.txt"
+            full_text = txt_path.read_text(encoding="utf-8", errors="replace").rstrip("\n") if txt_path.exists() else ""
+            lines = full_text.splitlines() if full_text else []
+            entities = vn_ocr.extract_vietnamese_entities(full_text, src_file.name)
+            if meta.get("company"):
+                entities["company"] = meta["company"]
+            results.append(
+                {
+                    "file": str(src_file),
+                    "filename": src_file.name,
+                    "engine": engine,
+                    "router_engine": meta.get("engine", ""),
+                    "router_endpoint": meta.get("endpoint", ""),
+                    "line_count": len(lines),
+                    "lines": lines,
+                    "text": full_text,
+                    "entities": entities,
+                }
+            )
+        return results
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="vn-ocr: Vietnamese OCR CLI wrapper delegating to ocr-router"
+    )
+    parser.add_argument("target", nargs="?", help="File or directory to OCR")
+    parser.add_argument(
+        "--engine",
+        choices=["local", "vision", "hybrid"],
+        default="local",
+        help="OCR engine mode: 'local' (offline), 'vision' (online AI), or 'hybrid' (auto)",
+    )
+    parser.add_argument("--region", action="store_true", help="Select Wayland screen region to OCR into clipboard")
+    parser.add_argument("--screen", action="store_true", help="Capture full Wayland screen to OCR into clipboard")
+    parser.add_argument("--clipboard", action="store_true", help="OCR image from Wayland clipboard")
+    parser.add_argument("--copy", action="store_true", help="Copy extracted Vietnamese text to Wayland clipboard")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON with Vietnamese entities")
+    parser.add_argument("-o", "--output", help="Write output to file path")
+
+    args = parser.parse_args()
+
+    temp_img: Path | None = None
+    try:
+        if args.region or args.screen:
+            temp_img = capture_wayland_image(region=args.region)
+            target_path = temp_img
+            args.copy = True
+        elif args.clipboard:
+            temp_img = capture_clipboard_image()
+            target_path = temp_img
+            args.copy = True
+        elif args.target:
+            target_path = Path(args.target).expanduser().resolve()
+        else:
+            parser.print_help()
+            return 1
+
+        if not target_path.exists():
+            print(f"Error: Path not found: {target_path}", file=sys.stderr)
+            return 1
+
+        if target_path.is_dir():
+            files = sorted(p for p in target_path.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS)
+            results = run_via_router(target_path, engine=args.engine) if files else []
+            if args.json:
+                output_str = json.dumps(results, ensure_ascii=False, indent=2)
+            else:
+                blocks = [
+                    f"=== {r['filename']} (Company: {r['entities']['company']}, Lines: {r['line_count']}) ===\n{r['text']}"
+                    for r in results
+                ]
+                output_str = "\n\n".join(blocks)
+        else:
+            results = run_via_router(target_path, engine=args.engine)
+            res = results[0]
+            output_str = json.dumps(res, ensure_ascii=False, indent=2) if args.json else res["text"]
+
+            if args.copy:
+                copied = copy_to_clipboard(res["text"])
+                if copied and (args.region or args.screen or args.clipboard):
+                    notify_desktop("Vietnamese OCR Complete", f"Copied {res['line_count']} lines to clipboard.")
+
+        if args.output:
+            out_file = Path(args.output).expanduser().resolve()
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(output_str, encoding="utf-8")
+            print(f"Saved Vietnamese OCR output to: {out_file}")
+        else:
+            print(output_str)
+
+        return 0
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if temp_img and temp_img.exists():
+            try:
+                temp_img.unlink()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

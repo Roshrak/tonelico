@@ -1,0 +1,1421 @@
+#!/usr/bin/env python3
+"""
+ocr-router — Unified one-shot OCR router for NixOS (tonelico-nix).
+
+Reuses:
+  - ~/.local/lib/vn_ocr.py (Tesseract 5.5.3 vie+eng, NFC normalization, detect_company)
+  - ~/.local/bin/vnocr-scan (VNBook PDF-to-Markdown OCR)
+  - PaddleX / PaddleOCR path from ~/.local/bin/paddleocr-mcp-local (hermes-ocr venv)
+
+Config: ~/.config/ocr/config.toml
+Output: ~/OCR/Scanned/<YYYY-MM-DD>/<stem>/
+  - <original_file> (moved by default, or copied with --copy)
+  - result.md
+  - result.txt
+  - meta.json (type, engine, endpoint, mode, pages, duration, company, ...)
+
+HARD RULE:
+  AI calls may ONLY target http://127.0.0.1:8007 (default) or http://127.0.0.1:2048 (second).
+  Any other base URL (Antigravity, agy.hh18, :8045, etc.) is strictly refused.
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import base64
+import fcntl
+import gc
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+# --- NixOS hermes-ocr venv self-bootstrap (matches vn-ocr & paddleocr-mcp-local) ---
+OCR_VENV_PYTHON = Path("/home/aesc/.local/share/hermes-ocr/venv/bin/python")
+TESSDATA_DIR = Path("/home/aesc/.local/share/tessdata")
+REQUIRED_LIBS = [
+    "/run/current-system/sw/share/nix-ld/lib",
+    "/home/aesc/.local/share/nix-roots/hermes-ocr-libgl/lib",
+    "/home/aesc/.local/share/nix-roots/hermes-ocr-glib/lib",
+]
+
+
+def _bootstrap_venv() -> None:
+    if sys.argv and sys.argv[-1] == "--reexeced":
+        sys.argv.pop()
+        return
+
+    current_ld = os.environ.get("LD_LIBRARY_PATH", "")
+    missing_libs = [p for p in REQUIRED_LIBS if p not in current_ld and os.path.exists(p)]
+    needs_reexec = False
+    new_env = os.environ.copy()
+
+    if missing_libs:
+        new_env["LD_LIBRARY_PATH"] = ":".join(missing_libs) + (":" + current_ld if current_ld else "")
+        needs_reexec = True
+    if new_env.get("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT") != "False":
+        new_env["PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT"] = "False"
+        needs_reexec = True
+    if new_env.get("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK") != "True":
+        new_env["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
+        needs_reexec = True
+    new_env.setdefault("PADDLE_PDX_MODEL_SOURCE", "BOS")
+    new_env.setdefault("TESSDATA_PREFIX", str(TESSDATA_DIR))
+
+    if OCR_VENV_PYTHON.exists() and Path(sys.executable) != OCR_VENV_PYTHON:
+        needs_reexec = True
+
+    if needs_reexec:
+        target_py = str(OCR_VENV_PYTHON) if OCR_VENV_PYTHON.exists() else sys.executable
+        os.execve(target_py, [target_py, __file__, *sys.argv[1:], "--reexeced"], new_env)
+
+
+_bootstrap_venv()
+
+sys.path.insert(0, "/home/aesc/.local/lib")
+import vn_ocr  # noqa: E402
+
+# --- Constants & Hard URL Guard ---
+DEFAULT_CONFIG_PATH = Path("~/.config/ocr/config.toml").expanduser()
+ALLOWED_LOCAL_AI_HOSTS = {"127.0.0.1"}
+ALLOWED_LOCAL_AI_PORTS = {8007, 2048}
+ALLOWED_REMOTE_AI_URLS = {"https://aistudio.hh18.dpdns.org"}
+FORBIDDEN_URL_TOKENS = ("agy", "8045", "antigravity")
+
+CAPTCHA_OR_BLOCK_MARKERS = (
+    "captcha",
+    "verify you are human",
+    "unusual traffic",
+    "barderror",
+    "access denied",
+    "blocked",
+    "rate limit",
+    "too many requests",
+)
+
+UNACCENTED_VN_TOKENS = (
+    "cong hoa",
+    "viet nam",
+    "doc lap",
+    "hanh phuc",
+    "cong ty",
+    "dia chi",
+    "don vi",
+    "quyet dinh",
+    "thong bao",
+    "giay chung nhan",
+    "giay cong nhan",
+    "hoa don",
+    "hop dong",
+    "ho so",
+    "ngay",
+    "thang",
+    "giam doc",
+    "truong phong",
+)
+
+VISION_OCR_PROMPT = (
+    "You are a professional Vietnamese and English OCR engine. "
+    "Transcribe 100% of the text visible in this image accurately, including printed text, "
+    "handwriting, numbers, dates, tables (as Markdown tables), and red stamps/seals if present. "
+    "Preserve all Vietnamese diacritics and natural line breaks. "
+    "Output ONLY the transcribed text/Markdown with no commentary or explanation."
+)
+
+
+def validate_ai_base_url(url: str) -> str:
+    """Strictly enforce the HARD RULE: only http://127.0.0.1:8007 or https://aistudio.hh18.dpdns.org (or legacy :2048)."""
+    raw = (url or "").strip().rstrip("/")
+    lower = raw.lower()
+    for tok in FORBIDDEN_URL_TOKENS:
+        if tok in lower:
+            raise ValueError(f"Refused forbidden AI base URL: {url!r}")
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme == "https" and parsed.hostname == "aistudio.hh18.dpdns.org" and parsed.port is None:
+        if parsed.path not in ("", "/v1"):
+            raise ValueError(f"Refused AI base URL path {parsed.path!r}: {url!r}")
+        return "https://aistudio.hh18.dpdns.org"
+    if parsed.scheme != "http":
+        raise ValueError(f"Refused AI base URL (only http://127.0.0.1:8007 or https://aistudio.hh18.dpdns.org allowed): {url!r}")
+    if parsed.hostname not in ALLOWED_LOCAL_AI_HOSTS:
+        raise ValueError(f"Refused AI base URL host {parsed.hostname!r}: {url!r}")
+    if parsed.port not in ALLOWED_LOCAL_AI_PORTS:
+        raise ValueError(f"Refused AI base URL port {parsed.port!r}: {url!r}")
+    if parsed.path not in ("", "/v1"):
+        raise ValueError(f"Refused AI base URL path {parsed.path!r}: {url!r}")
+    return f"http://127.0.0.1:{parsed.port}"
+
+
+def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
+    defaults: Dict[str, Any] = {
+        "default_mode": "auto",
+        "paths": {
+            "output_root": "~/OCR/Scanned",
+            "failed_root": "~/OCR/Failed",
+            "hermes_feed_root": "~/.hermes/ocr-data",
+            "ocr_tools_venv": "~/.local/share/ocr-tools/venv",
+            "hermes_ocr_python": "~/.local/share/hermes-ocr/venv/bin/python",
+            "vnocr_scan_bin": "~/.local/bin/vnocr-scan",
+            "gemini_web2api_dir": "~/gemini-web2api",
+            "gemini_web2api_python": "~/.venvs/gemini-web2api/bin/python",
+            "gemini_web2api_config": "~/gemini-web2api/config.json",
+            "env_file": "~/.hermes/.env",
+            "handlers_dir": "~/.local/lib/ocr_handlers",
+        },
+        "video": {
+            "max_frames": 200,
+            "min_interval_sec": 2.0,
+            "scene_threshold": 0.2,
+            "phash_threshold": 6,
+        },
+        "archive": {
+            "max_files": 200,
+            "max_total_bytes": 262144000,
+            "max_member_bytes": 104857600,
+        },
+        "local": {
+            "engine": "tesseract",
+            "use_paddle": False,
+            "tesseract_lang": "vie+eng",
+            "tesseract_psm": "6",
+            "pdf_render_scale": 3.0,
+        },
+        "auto": {
+            "min_chars_per_page": 80,
+            "min_diacritics_per_page": 3,
+            "min_diacritics_ratio": 0.015,
+            "try_local_first": True,
+        },
+        "ai": {
+            "allowed_base_urls": ["http://127.0.0.1:8007", "https://aistudio.hh18.dpdns.org"],
+            "primary_base_url": "http://127.0.0.1:8007",
+            "secondary_base_url": "https://aistudio.hh18.dpdns.org",
+            # TODO: :8007 (gemini-web2api) has no hydrogen model; model selection for :8007 is pending Roshrak's decision.
+            "model": "gemini-4-hydrogen-medium",
+            "primary_start_on_demand": True,
+            "primary_startup_wait_sec": 20,
+            "request_timeout_sec": 120,
+            "vnbook_timeout_sec": 600,
+        },
+    }
+    if config_path.exists():
+        with config_path.open("rb") as f:
+            loaded = tomllib.load(f)
+        for k, v in loaded.items():
+            if isinstance(v, dict) and isinstance(defaults.get(k), dict):
+                defaults[k].update(v)
+            else:
+                defaults[k] = v
+
+    # Validate every configured AI URL up front
+    ai_cfg = defaults["ai"]
+    ai_cfg["allowed_base_urls"] = [validate_ai_base_url(u) for u in ai_cfg.get("allowed_base_urls", [])]
+    ai_cfg["primary_base_url"] = validate_ai_base_url(ai_cfg["primary_base_url"])
+    ai_cfg["secondary_base_url"] = validate_ai_base_url(ai_cfg["secondary_base_url"])
+    return defaults
+
+
+def _read_env_key(env_file: Path, key_name: str) -> str:
+    """Read a single allowed key from env or env_file. Never reads AGY_* keys."""
+    if key_name.upper().startswith("AGY"):
+        raise ValueError(f"Refused forbidden key lookup: {key_name}")
+    val = os.environ.get(key_name, "").strip()
+    if val:
+        return val
+    if env_file.exists():
+        prefix = f"{key_name}="
+        for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line_s = line.strip()
+            if line_s.startswith(prefix):
+                return line_s.split("=", 1)[1].strip().strip("\"'")
+    return ""
+
+
+# --- On-demand :8007 lifecycle manager ---
+class GeminiWeb2ApiManager:
+    """Starts 127.0.0.1:8007 on demand and stops it on exit if we started it."""
+
+    def __init__(self, cfg: Dict[str, Any]) -> None:
+        self.cfg = cfg
+        self.primary_url = validate_ai_base_url(cfg["ai"]["primary_base_url"])
+        self.secondary_url = validate_ai_base_url(cfg["ai"]["secondary_base_url"])
+        self._proc: Optional[subprocess.Popen[Any]] = None
+        self._started_by_us = False
+        self._primary_failed = False
+        self._registered_cleanup = False
+
+    def is_endpoint_up(self, base_url: str, timeout: float = 2.0) -> bool:
+        base = validate_ai_base_url(base_url)
+        for path in ("/v1/models", "/"):
+            try:
+                req = urllib.request.Request(f"{base}{path}", headers={"User-Agent": "curl/8.0"}, method="GET")
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    if 200 <= resp.status < 500:
+                        return True
+            except urllib.error.HTTPError as e:
+                # 401/403 on /v1/models still proves the HTTP server is listening
+                if e.code in (401, 403):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def ensure_primary_running(self) -> bool:
+        if self._primary_failed:
+            return False
+        if self.is_endpoint_up(self.primary_url, timeout=1.5):
+            return True
+        if not self.cfg["ai"].get("primary_start_on_demand", True):
+            return False
+
+        app_dir = Path(self.cfg["paths"]["gemini_web2api_dir"]).expanduser()
+        py_bin = Path(self.cfg["paths"]["gemini_web2api_python"]).expanduser()
+        cfg_file = Path(self.cfg["paths"]["gemini_web2api_config"]).expanduser()
+        wait_sec = float(self.cfg["ai"].get("primary_startup_wait_sec", 20))
+
+        if not (app_dir.is_dir() and py_bin.exists() and cfg_file.exists()):
+            self._primary_failed = True
+            return False
+
+        env = os.environ.copy()
+        env.setdefault("SSL_CERT_FILE", "/etc/ssl/certs/ca-bundle.crt")
+        try:
+            self._proc = subprocess.Popen(
+                [str(py_bin), "-m", "gemini_web2api", "--config", str(cfg_file)],
+                cwd=str(app_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._started_by_us = True
+            if not self._registered_cleanup:
+                atexit.register(self.stop_if_started)
+                self._registered_cleanup = True
+        except Exception:
+            self._primary_failed = True
+            return False
+
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                self._primary_failed = True
+                self._started_by_us = False
+                return False
+            if self.is_endpoint_up(self.primary_url, timeout=1.5):
+                return True
+            time.sleep(0.5)
+
+        # Timed out waiting for startup; stop it immediately
+        self._primary_failed = True
+        self.stop_if_started()
+        return False
+
+    def mark_primary_failed(self) -> None:
+        self._primary_failed = True
+
+    def candidate_endpoints(self) -> List[str]:
+        """Return ordered allowed endpoints to try: [:8007 (if reachable), :2048 (if reachable)]."""
+        eps: List[str] = []
+        if self.ensure_primary_running():
+            eps.append(self.primary_url)
+        if self.is_endpoint_up(self.secondary_url, timeout=2.0):
+            eps.append(self.secondary_url)
+        return eps
+
+    def stop_if_started(self) -> None:
+        if not self._started_by_us or self._proc is None:
+            return
+        proc = self._proc
+        self._started_by_us = False
+        self._proc = None
+        try:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    return
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+
+# --- Text Quality Assessment ---
+def _looks_like_unaccented_vietnamese(text: str) -> bool:
+    low = text.lower()
+    hits = sum(1 for tok in UNACCENTED_VN_TOKENS if tok in low)
+    return hits >= 2
+
+
+def is_text_poor(text: str, pages: int, cfg: Dict[str, Any]) -> bool:
+    """Return True when extracted text is missing, too short for page count, or diacritic-poor."""
+    norm = unicodedata.normalize("NFC", text or "").strip()
+    if not norm:
+        return True
+
+    pages = max(1, int(pages))
+    auto_cfg = cfg["auto"]
+    min_chars = int(auto_cfg.get("min_chars_per_page", 80))
+    min_diac_per_page = int(auto_cfg.get("min_diacritics_per_page", 3))
+    min_diac_ratio = float(auto_cfg.get("min_diacritics_ratio", 0.015))
+
+    compact = re.sub(r"\s+", " ", norm)
+    if len(compact) < min_chars * pages:
+        return True
+
+    # Check for encoding corruption / replacement characters
+    bad_chars = compact.count("\ufffd") + sum(1 for c in compact if ord(c) < 32 and c not in "\n\r\t")
+    if bad_chars / max(1, len(compact)) > 0.02:
+        return True
+
+    alpha_chars = sum(1 for c in compact if c.isalpha())
+    if alpha_chars == 0:
+        return True
+
+    diacritics = vn_ocr.count_vietnamese_diacritics(compact)
+    diac_ratio = diacritics / alpha_chars
+
+    # Few diacritics: flag if unaccented Vietnamese is detected or text is both sparse and low-diacritic
+    if diacritics < min_diac_per_page * pages and diac_ratio < min_diac_ratio:
+        if _looks_like_unaccented_vietnamese(compact):
+            return True
+        if len(compact) < (min_chars * 2) * pages:
+            return True
+
+    return False
+
+
+def _is_captcha_or_blocked(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low:
+        return True
+    if len(low) < 120:
+        for marker in CAPTCHA_OR_BLOCK_MARKERS:
+            if marker in low:
+                return True
+    return False
+
+
+# --- Router Context & Handler Registry ---
+@dataclass
+class HandlerResult:
+    file_type: str
+    text: str
+    markdown: str
+    pages: int
+    engine: str
+    endpoint: str
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+
+class RouterContext:
+    def __init__(
+        self,
+        cfg: Dict[str, Any],
+        mode: str,
+        use_paddle: bool = False,
+        ai_manager: Optional[GeminiWeb2ApiManager] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.mode = mode
+        self.use_paddle = use_paddle or bool(cfg["local"].get("use_paddle", False)) or (
+            cfg["local"].get("engine") == "paddle"
+        )
+        self.ai_manager = ai_manager or GeminiWeb2ApiManager(cfg)
+        self._paddle_pipeline: Any = None
+        self.env_file = Path(cfg["paths"]["env_file"]).expanduser()
+
+    def get_api_key_for_endpoint(self, endpoint: str) -> str:
+        ep = validate_ai_base_url(endpoint)
+        if ep.endswith(":2048") or ep.startswith("https://aistudio.hh18.dpdns.org"):
+            return _read_env_key(self.env_file, "AISTUDIO2API_API_KEY")
+        if ep.endswith(":8007"):
+            return _read_env_key(self.env_file, "GEMINI_WEB2API_API_KEY")
+        return ""
+
+    # --- Local OCR engines ---
+    def _get_paddle_pipeline(self) -> Any:
+        if self._paddle_pipeline is None:
+            from paddlex import create_pipeline  # type: ignore
+
+            self._paddle_pipeline = create_pipeline(pipeline="OCR")
+        return self._paddle_pipeline
+
+    def cleanup(self) -> None:
+        self._paddle_pipeline = None
+        gc.collect()
+
+    def ocr_pil_local(self, pil_img: Any) -> Tuple[str, str]:
+        """Run local OCR (Paddle if requested, else Tesseract 5.5.3 vie+eng). Returns (text, engine_name)."""
+        if self.use_paddle:
+            try:
+                import numpy as np  # type: ignore
+
+                pipeline = self._get_paddle_pipeline()
+                output = pipeline.predict(np.array(pil_img.convert("RGB")))
+                lines: List[str] = []
+                for res in output:
+                    lines.extend(res.get("rec_texts", []))
+                text = vn_ocr.normalize_vietnamese_text("\n".join(lines))
+                if text:
+                    return text, "paddle"
+            except Exception:
+                pass
+
+        lang = str(self.cfg["local"].get("tesseract_lang", "vie+eng"))
+        psm = str(self.cfg["local"].get("tesseract_psm", "6"))
+        with tempfile.NamedTemporaryFile(suffix=".png") as tmp:
+            pil_img.save(tmp.name, format="PNG", dpi=(300, 300))
+            text = vn_ocr._run_tesseract_image(Path(tmp.name), lang=lang, psm=psm)
+        return text, "tesseract"
+
+    def ocr_pil(self, pil_img: Any, *, force_local: bool = False) -> Tuple[str, str, str]:
+        """OCR a single PIL Image according to ctx.mode (or local if force_local). Returns (text, engine, endpoint)."""
+        from PIL import Image
+
+        img = pil_img
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        w, h = img.size
+        if 0 < w < 1200:
+            scale = 2 if w >= 600 else 3
+            img = img.resize((w * scale, h * scale), Image.Resampling.BICUBIC)
+
+        if force_local or self.mode == "local":
+            text, eng = self.ocr_pil_local(img)
+            return text, eng, "local"
+
+        if self.mode == "online":
+            vis = self.vision_ocr_images([img])
+            if vis:
+                text, ep = vis
+                return text, "vision", ep
+            text, eng = self.ocr_pil_local(img)
+            return text, eng, "local"
+
+        # mode == "auto": local first, then vision -> local
+        local_text, local_eng = self.ocr_pil_local(img)
+        if not is_text_poor(local_text, 1, self.cfg):
+            return local_text, local_eng, "local"
+
+        vis = self.vision_ocr_images([img])
+        if vis:
+            vis_text, ep = vis
+            return vis_text, "vision", ep
+
+        return local_text, local_eng, "local"
+
+    # --- Online AI OCR engines (strictly :8007 then :2048) ---
+    def vision_ocr_pil(self, pil_img: Any, endpoint: str) -> Optional[str]:
+        ep = validate_ai_base_url(endpoint)
+        model = str(self.cfg["ai"]["model"])
+        timeout = int(self.cfg["ai"].get("request_timeout_sec", 120))
+        api_key = self.get_api_key_for_endpoint(ep)
+
+        buf = io.BytesIO()
+        pil_img.convert("RGB").save(buf, format="PNG", dpi=(300, 300))
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json",
+            "User-Agent": "curl/8.0",
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        payload = json.dumps(
+            {
+                "model": model,
+                "temperature": 0.0,
+                "stream": True,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": VISION_OCR_PROMPT},
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                        ],
+                    }
+                ],
+            }
+        ).encode("utf-8")
+
+        req = urllib.request.Request(
+            f"{ep}/v1/chat/completions",
+            data=payload,
+            headers=headers,
+            method="POST",
+        )
+        content: Optional[str] = None
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return None
+                raw_body = resp.read().decode("utf-8", errors="replace")
+        except Exception:
+            if ep == self.ai_manager.primary_url:
+                self.ai_manager.mark_primary_failed()
+            return None
+
+        stripped = raw_body.lstrip()
+        if stripped.startswith("{"):
+            try:
+                data = json.loads(stripped)
+            except ValueError:
+                return None
+            if isinstance(data, dict) and data.get("error"):
+                if ep == self.ai_manager.primary_url:
+                    self.ai_manager.mark_primary_failed()
+                return None
+            choices = data.get("choices") or []
+            if choices:
+                msg = (choices[0] or {}).get("message") or (choices[0] or {}).get("delta") or {}
+                if isinstance(msg.get("content"), str):
+                    content = msg["content"]
+        else:
+            chunks: List[str] = []
+            for line in raw_body.splitlines():
+                line = line.strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(data_str)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("error"):
+                    if ep == self.ai_manager.primary_url:
+                        self.ai_manager.mark_primary_failed()
+                    return None
+                for ch in (ev.get("choices") or []):
+                    delta = (ch or {}).get("delta") or (ch or {}).get("message") or {}
+                    piece = delta.get("content")
+                    if isinstance(piece, str):
+                        chunks.append(piece)
+            if chunks:
+                content = "".join(chunks)
+
+        if not isinstance(content, str) or not content.strip() or _is_captcha_or_blocked(content):
+            if ep == self.ai_manager.primary_url:
+                self.ai_manager.mark_primary_failed()
+            return None
+
+        return vn_ocr.normalize_vietnamese_text(content)
+
+    def vision_ocr_images(self, pil_images: List[Any]) -> Optional[Tuple[str, str]]:
+        """Try :8007 (starting on demand) then :2048 for vision OCR. Returns (text, endpoint) or None."""
+        for ep in self.ai_manager.candidate_endpoints():
+            page_texts: List[str] = []
+            ok = True
+            for img in pil_images:
+                res = self.vision_ocr_pil(img, ep)
+                if not res:
+                    ok = False
+                    break
+                page_texts.append(res)
+            if ok and page_texts:
+                joined = "\n\n".join(page_texts)
+                return joined, ep
+        return None
+
+    def vnbook_ocr_pdf(self, pdf_path: Path) -> Optional[Tuple[str, str]]:
+        """Run vnocr-scan on a PDF with a temporary config strictly restricted to :8007 or :2048."""
+        vnocr_bin = Path(self.cfg["paths"]["vnocr_scan_bin"]).expanduser()
+        if not (vnocr_bin.exists() and os.access(vnocr_bin, os.X_OK)):
+            return None
+
+        model = str(self.cfg["ai"]["model"])
+        timeout = int(self.cfg["ai"].get("vnbook_timeout_sec", 600))
+        req_timeout = int(self.cfg["ai"].get("request_timeout_sec", 120))
+
+        for ep in self.ai_manager.candidate_endpoints():
+            ep_valid = validate_ai_base_url(ep)
+            is_aistudio = ep_valid.endswith(":2048") or ep_valid.startswith("https://aistudio.hh18.dpdns.org")
+            key_env = "AISTUDIO2API_API_KEY" if is_aistudio else "GEMINI_WEB2API_API_KEY"
+            provider_slug = "aistudio" if is_aistudio else str(urllib.parse.urlparse(ep_valid).port or "local")
+            env = os.environ.copy()
+            # Ensure no AGY_* env vars leak into vnocr-scan
+            for k in list(env.keys()):
+                if k.upper().startswith("AGY"):
+                    env.pop(k, None)
+            if ep_valid.endswith(":8007") and not env.get("GEMINI_WEB2API_API_KEY"):
+                env["GEMINI_WEB2API_API_KEY"] = "anonymous"
+
+            with tempfile.TemporaryDirectory(prefix="ocr-router-vnbook-") as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                out_dir = tmp_path / "out"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                cfg_toml = tmp_path / "vnbook.toml"
+                cfg_toml.write_text(
+                    (
+                        "[ocr]\n"
+                        'mode = "book"\n'
+                        'prompt_id = "vnmed-v2"\n'
+                        f'model = "{model}"\n'
+                        "long_edge_px = 2400\n"
+                        'image_format = "jpeg"\n'
+                        "jpeg_quality = 88\n"
+                        "temperature = 0.0\n"
+                        "max_tokens = 16000\n"
+                        f"timeout_sec = {req_timeout}\n"
+                        "concurrency = 4\n"
+                        f'env_file = "{self.env_file}"\n\n'
+                        "[ladder]\n"
+                        "alt_models = []\n"
+                        "strict_temperature = 0.2\n"
+                        "tile_overlap = 0.08\n\n"
+                        "[verify]\n"
+                        "enabled = false\n"
+                        "models = []\n\n"
+                        "[[providers]]\n"
+                        f'name = "router-{provider_slug}"\n'
+                        f'base_url = "{ep_valid}/v1"\n'
+                        f'key_env = "{key_env}"\n'
+                        "max_concurrency = 4\n"
+                        "start_concurrency = 2\n"
+                        "min_concurrency = 1\n"
+                        "weight = 4\n"
+                        "restart_grace_sec = 10\n"
+                        f'models = ["{model}"]\n'
+                    ),
+                    encoding="utf-8",
+                )
+                env["VNBOOK_OCR_CONFIG"] = str(cfg_toml)
+                try:
+                    proc = subprocess.run(
+                        [str(vnocr_bin), str(pdf_path), "--out", str(out_dir)],
+                        cwd=str(tmp_path),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                    )
+                except Exception:
+                    if ep_valid == self.ai_manager.primary_url:
+                        self.ai_manager.mark_primary_failed()
+                    continue
+
+                if proc.returncode != 0:
+                    if ep_valid == self.ai_manager.primary_url:
+                        self.ai_manager.mark_primary_failed()
+                    continue
+
+                md_candidates = [p for p in sorted(out_dir.rglob("*.rag.md")) if p.is_file()]
+                if not md_candidates:
+                    md_candidates = [
+                        p
+                        for p in sorted(out_dir.rglob("*.md"))
+                        if p.is_file() and not p.name.endswith(".review.md")
+                    ]
+                for md_file in md_candidates:
+                    content = unicodedata.normalize("NFC", md_file.read_text(encoding="utf-8", errors="replace")).strip()
+                    if content and not _is_captcha_or_blocked(content):
+                        return content, ep_valid
+
+                if ep_valid == self.ai_manager.primary_url:
+                    self.ai_manager.mark_primary_failed()
+
+        return None
+
+
+# --- Format Handler Registry (extensible for Item 6) ---
+HandlerFn = Callable[[Path, RouterContext], HandlerResult]
+
+
+@dataclass
+class HandlerSpec:
+    file_type: str
+    extensions: Tuple[str, ...]
+    handler: HandlerFn
+
+
+HANDLER_REGISTRY: Dict[str, HandlerSpec] = {}
+
+
+def register_handler(extensions: Tuple[str, ...], file_type: str) -> Callable[[HandlerFn], HandlerFn]:
+    def decorator(fn: HandlerFn) -> HandlerFn:
+        norm_exts = tuple(e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions)
+        spec = HandlerSpec(file_type=file_type, extensions=norm_exts, handler=fn)
+        for ext in norm_exts:
+            HANDLER_REGISTRY[ext] = spec
+        return fn
+
+    return decorator
+
+
+def attach_ocr_tools_venv(cfg: Dict[str, Any]) -> None:
+    """Append ~/.local/share/ocr-tools/venv site-packages to sys.path without shadowing hermes-ocr."""
+    venv_root = Path(cfg["paths"].get("ocr_tools_venv", "~/.local/share/ocr-tools/venv")).expanduser()
+    if not venv_root.is_dir():
+        return
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    candidates = [venv_root / "lib" / py_ver / "site-packages"]
+    if not candidates[0].is_dir():
+        candidates = sorted((venv_root / "lib").glob("python*/site-packages"))
+    for sp in candidates:
+        sp_str = str(sp)
+        if sp.is_dir() and sp_str not in sys.path:
+            sys.path.append(sp_str)
+
+
+def lookup_handler(file_path: Path) -> Optional[HandlerSpec]:
+    """Resolve a registered handler, checking compound extensions (e.g. .tar.gz) before single suffix."""
+    name_low = file_path.name.lower()
+    suffixes = [s.lower() for s in file_path.suffixes]
+    if len(suffixes) >= 2:
+        compound = "".join(suffixes[-2:])
+        if compound in HANDLER_REGISTRY:
+            return HANDLER_REGISTRY[compound]
+    if suffixes:
+        spec = HANDLER_REGISTRY.get(suffixes[-1])
+        if spec is not None:
+            return spec
+    for ext, spec in HANDLER_REGISTRY.items():
+        if name_low.endswith(ext):
+            return spec
+    return None
+
+
+def load_external_handlers(handlers_dir: Path) -> None:
+    """Load pluggable Item 6 format handlers from handlers_dir/*.py if present."""
+    if not handlers_dir.is_dir():
+        return
+    for py_file in sorted(handlers_dir.glob("*.py")):
+        if py_file.name.startswith("_"):
+            continue
+        spec = importlib.util.spec_from_file_location(f"ocr_handler_{py_file.stem}", py_file)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            setattr(mod, "register_handler", register_handler)
+            setattr(mod, "HandlerResult", HandlerResult)
+            setattr(mod, "RouterContext", RouterContext)
+            setattr(mod, "HANDLER_REGISTRY", HANDLER_REGISTRY)
+            setattr(mod, "lookup_handler", lookup_handler)
+            setattr(mod, "is_text_poor", is_text_poor)
+            setattr(mod, "vn_ocr", vn_ocr)
+            spec.loader.exec_module(mod)
+
+
+# --- Built-in Core Handlers ---
+@register_handler((".txt", ".md"), file_type="text")
+def handle_text(file_path: Path, ctx: RouterContext) -> HandlerResult:
+    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    norm = vn_ocr.normalize_vietnamese_text(raw)
+    return HandlerResult(
+        file_type="text",
+        text=norm,
+        markdown=raw.strip() if file_path.suffix.lower() == ".md" else norm,
+        pages=1,
+        engine="native",
+        endpoint="local",
+    )
+
+
+@register_handler((".docx",), file_type="docx")
+def handle_docx(file_path: Path, ctx: RouterContext) -> HandlerResult:
+    lines = vn_ocr.extract_docx_lines(file_path)
+    text = "\n".join(lines)
+    return HandlerResult(
+        file_type="docx",
+        text=text,
+        markdown=text,
+        pages=1,
+        engine="native",
+        endpoint="local",
+    )
+
+
+@register_handler((".odt",), file_type="odt")
+def handle_odt(file_path: Path, ctx: RouterContext) -> HandlerResult:
+    lines = vn_ocr.extract_odt_lines(file_path)
+    text = "\n".join(lines)
+    return HandlerResult(
+        file_type="odt",
+        text=text,
+        markdown=text,
+        pages=1,
+        engine="native",
+        endpoint="local",
+    )
+
+
+@register_handler((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"), file_type="image")
+def handle_image(file_path: Path, ctx: RouterContext) -> HandlerResult:
+    from PIL import Image
+
+    img = Image.open(file_path)
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    w, h = img.size
+    if w < 1200:
+        scale = 2 if w >= 600 else 3
+        img = img.resize((w * scale, h * scale), Image.Resampling.BICUBIC)
+
+    if ctx.mode == "local":
+        text, eng = ctx.ocr_pil_local(img)
+        return HandlerResult("image", text, text, 1, eng, "local")
+
+    if ctx.mode == "online":
+        vis = ctx.vision_ocr_images([img])
+        if vis:
+            text, ep = vis
+            return HandlerResult("image", text, text, 1, "vision", ep)
+        # Hard rule: if both :8007 and :2048 fail, fall back to local
+        text, eng = ctx.ocr_pil_local(img)
+        return HandlerResult("image", text, text, 1, eng, "local")
+
+    # mode == "auto": local first, then vision -> local
+    local_text, local_eng = ctx.ocr_pil_local(img)
+    if not is_text_poor(local_text, 1, ctx.cfg):
+        return HandlerResult("image", local_text, local_text, 1, local_eng, "local")
+
+    vis = ctx.vision_ocr_images([img])
+    if vis:
+        vis_text, ep = vis
+        return HandlerResult("image", vis_text, vis_text, 1, "vision", ep)
+
+    return HandlerResult("image", local_text, local_text, 1, local_eng, "local")
+
+
+@register_handler((".pdf",), file_type="pdf")
+def handle_pdf(file_path: Path, ctx: RouterContext) -> HandlerResult:
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(str(file_path))
+    num_pages = max(1, len(pdf))
+    scale = float(ctx.cfg["local"].get("pdf_render_scale", 3.0))
+
+    # Step 1: Extract embedded native digital text layer
+    native_pages: List[str] = []
+    for idx in range(len(pdf)):
+        raw = pdf[idx].get_textpage().get_text_range() or ""
+        native_pages.append(vn_ocr.normalize_vietnamese_text(raw))
+    native_text = "\n\n".join(p for p in native_pages if p)
+
+    def _render_all_pages() -> List[Any]:
+        return [pdf[idx].render(scale=scale).to_pil() for idx in range(len(pdf))]
+
+    def _run_local_pdf() -> Tuple[str, str]:
+        page_texts: List[str] = []
+        used_eng = "tesseract"
+        for idx in range(len(pdf)):
+            pil_img = pdf[idx].render(scale=scale).to_pil()
+            t, eng = ctx.ocr_pil_local(pil_img)
+            used_eng = eng
+            # Fuse with native page text when native text is rich
+            nat = native_pages[idx] if idx < len(native_pages) else ""
+            if nat and len(nat.splitlines()) >= 5 and vn_ocr.count_vietnamese_diacritics(nat) >= vn_ocr.count_vietnamese_diacritics(t) * 0.8:
+                page_texts.append(nat)
+            else:
+                page_texts.append(t or nat)
+        return "\n\n".join(p for p in page_texts if p), used_eng
+
+    if ctx.mode == "local":
+        if not is_text_poor(native_text, num_pages, ctx.cfg):
+            return HandlerResult("pdf", native_text, native_text, num_pages, "native", "local")
+        local_text, eng = _run_local_pdf()
+        return HandlerResult("pdf", local_text, local_text, num_pages, eng, "local")
+
+    if ctx.mode == "online":
+        # Chain: vnbook -> vision -> local
+        vb = ctx.vnbook_ocr_pdf(file_path)
+        if vb:
+            md_text, ep = vb
+            return HandlerResult("pdf", md_text, md_text, num_pages, "vnbook", ep)
+
+        vis = ctx.vision_ocr_images(_render_all_pages())
+        if vis:
+            vis_text, ep = vis
+            return HandlerResult("pdf", vis_text, vis_text, num_pages, "vision", ep)
+
+        local_text, eng = _run_local_pdf()
+        return HandlerResult("pdf", local_text, local_text, num_pages, eng, "local")
+
+    # mode == "auto":
+    # 1. Native text first
+    if not is_text_poor(native_text, num_pages, ctx.cfg):
+        return HandlerResult("pdf", native_text, native_text, num_pages, "native", "local")
+
+    # 2. Local first
+    local_text, local_eng = _run_local_pdf()
+    if ctx.cfg["auto"].get("try_local_first", True) and not is_text_poor(local_text, num_pages, ctx.cfg):
+        return HandlerResult("pdf", local_text, local_text, num_pages, local_eng, "local")
+
+    # 3. Escalate chain: vnbook -> vision -> local
+    vb = ctx.vnbook_ocr_pdf(file_path)
+    if vb:
+        md_text, ep = vb
+        return HandlerResult("pdf", md_text, md_text, num_pages, "vnbook", ep)
+
+    vis = ctx.vision_ocr_images(_render_all_pages())
+    if vis:
+        vis_text, ep = vis
+        return HandlerResult("pdf", vis_text, vis_text, num_pages, "vision", ep)
+
+    return HandlerResult("pdf", local_text or native_text, local_text or native_text, num_pages, local_eng, "local")
+
+
+# --- Output Writer ---
+def _safe_stem(stem: str) -> str:
+    cleaned = re.sub(r'[\\/*?:"<>|]', "_", stem).strip(" .")
+    return cleaned or "document"
+
+
+def _make_output_dir(output_root: Path, stem: str, date_str: str) -> Path:
+    day_dir = output_root / date_str
+    day_dir.mkdir(parents=True, exist_ok=True)
+    safe = _safe_stem(stem)
+    target = day_dir / safe
+    if target.exists():
+        ts = datetime.now().strftime("%H%M%S")
+        target = day_dir / f"{safe}_{ts}"
+        idx = 1
+        while target.exists():
+            target = day_dir / f"{safe}_{ts}_{idx}"
+            idx += 1
+    target.mkdir(parents=True, exist_ok=False)
+    return target
+
+
+def move_to_failed(
+    src: Path,
+    failed_root: Path,
+    reason: str,
+    copy_original: bool = False,
+) -> Dict[str, Any]:
+    """Move (or copy if --copy) an unsupported/failed file to ~/OCR/Failed/<date>/ with a .txt reason sidecar."""
+    src_resolved = src.expanduser().resolve()
+    failed_resolved = failed_root.expanduser().resolve()
+    short_reason = re.sub(r"\s+", " ", (reason or "Processing failed")).strip()[:500]
+
+    # Never loop on files already inside failed_root
+    try:
+        src_resolved.relative_to(failed_resolved)
+        return {
+            "source_file": str(src_resolved),
+            "failed_path": str(src_resolved),
+            "reason_file": str(src_resolved) + ".txt",
+            "error": short_reason,
+        }
+    except ValueError:
+        pass
+
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    day_dir = failed_resolved / date_str
+    day_dir.mkdir(parents=True, exist_ok=True)
+
+    dest = day_dir / src_resolved.name
+    if dest.exists():
+        ts = datetime.now().strftime("%H%M%S")
+        dest = day_dir / f"{src_resolved.stem}_{ts}{src_resolved.suffix}"
+        idx = 1
+        while dest.exists():
+            dest = day_dir / f"{src_resolved.stem}_{ts}_{idx}{src_resolved.suffix}"
+            idx += 1
+
+    if src_resolved.is_file():
+        if copy_original:
+            shutil.copy2(src_resolved, dest)
+        else:
+            shutil.move(str(src_resolved), str(dest))
+
+    reason_path = Path(f"{dest}.txt")
+    reason_path.write_text(
+        f"file: {src_resolved.name}\n"
+        f"timestamp: {datetime.now().isoformat(timespec='seconds')}\n"
+        f"reason: {short_reason}\n",
+        encoding="utf-8",
+    )
+    return {
+        "source_file": str(src_resolved),
+        "failed_path": str(dest),
+        "reason_file": str(reason_path),
+        "error": short_reason,
+    }
+
+
+def _yaml_scalar(value: Any) -> str:
+    text = re.sub(r"[\r\n]+", " ", str(value or "")).strip()
+    if not text:
+        return '""'
+    if any(ch in text for ch in (":", "#", '"', "'", "[", "]", "{", "}", "|", ">")):
+        return json.dumps(text, ensure_ascii=False)
+    return text
+
+
+def _md_table_cell(value: Any) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text.replace("|", "/") or "-"
+
+
+def _one_line_summary(text: str, max_len: int = 120) -> str:
+    chunks: List[str] = []
+    for raw_line in (text or "").splitlines():
+        cleaned = re.sub(r"^[#>*\-\s`]+", "", raw_line).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        if not cleaned or set(cleaned) <= set("-_=*|:."):
+            continue
+        chunks.append(cleaned)
+        if sum(len(c) for c in chunks) >= max_len:
+            break
+    summary = " — ".join(chunks).replace("|", "/").strip()
+    if not summary:
+        return "(empty)"
+    if len(summary) > max_len:
+        summary = summary[: max_len - 1].rstrip() + "…"
+    return summary
+
+
+def write_hermes_feed(
+    feed_root: Path,
+    src_name: str,
+    stem: str,
+    date_str: str,
+    meta: Dict[str, Any],
+    body_text: str,
+    plain_text: str,
+) -> Tuple[Path, Path]:
+    """Write full OCR text to ~/.hermes/ocr-data/<date>/<stem>.md and append one INDEX.md line."""
+    root = feed_root.expanduser()
+    day_dir = root / date_str
+    day_dir.mkdir(parents=True, exist_ok=True)
+
+    safe = _safe_stem(stem)
+    feed_file = day_dir / f"{safe}.md"
+    if feed_file.exists():
+        ts = datetime.now().strftime("%H%M%S")
+        feed_file = day_dir / f"{safe}_{ts}.md"
+        idx = 1
+        while feed_file.exists():
+            feed_file = day_dir / f"{safe}_{ts}_{idx}.md"
+            idx += 1
+
+    header = (
+        "---\n"
+        f"source: {_yaml_scalar(meta.get('source_file', src_name))}\n"
+        f"date: {_yaml_scalar(date_str)}\n"
+        f"type: {_yaml_scalar(meta.get('type', 'unknown'))}\n"
+        f"engine: {_yaml_scalar(meta.get('engine', 'unknown'))}\n"
+        f"company: {_yaml_scalar(meta.get('company', 'Unsorted'))}\n"
+        "---\n\n"
+    )
+    feed_file.write_text(header + (body_text or "").rstrip() + "\n", encoding="utf-8")
+
+    index_path = root / "INDEX.md"
+    lock_path = root / ".index.lock"
+    rel_link = f"{date_str}/{feed_file.name}"
+    name_cell = f"[{_md_table_cell(src_name)}]({rel_link})"
+    row = (
+        f"| {name_cell} | {_md_table_cell(date_str)} | {_md_table_cell(meta.get('type', 'unknown'))} "
+        f"| {_md_table_cell(meta.get('company', 'Unsorted'))} | {_one_line_summary(plain_text)} |\n"
+    )
+
+    with lock_path.open("a+", encoding="utf-8") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            need_header = (not index_path.exists()) or (index_path.stat().st_size == 0)
+            with index_path.open("a", encoding="utf-8") as idx_fp:
+                if need_header:
+                    idx_fp.write(
+                        "# Hermes OCR Data Feed Index\n\n"
+                        "| Name | Date | Type | Company | Summary |\n"
+                        "|---|---|---|---|---|\n"
+                    )
+                idx_fp.write(row)
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+    return feed_file, index_path
+
+
+def route_file(
+    file_path: Path,
+    ctx: RouterContext,
+    output_root: Path,
+    copy_original: bool = False,
+    failed_root: Optional[Path] = None,
+    hermes_feed_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    src = file_path.expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Input file not found: {src}")
+
+    spec = lookup_handler(src)
+    if spec is None:
+        ext = "".join(src.suffixes[-2:]).lower() if len(src.suffixes) >= 2 else src.suffix.lower()
+        reason = f"Unsupported file format: {ext or '(no extension)'}"
+        if failed_root is not None:
+            return move_to_failed(src, failed_root, reason, copy_original=copy_original)
+        raise ValueError(reason)
+
+    t0 = time.monotonic()
+    try:
+        res = spec.handler(src, ctx)
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        if failed_root is not None:
+            return move_to_failed(src, failed_root, reason, copy_original=copy_original)
+        raise
+    duration = round(time.monotonic() - t0, 3)
+
+    text_nfc = unicodedata.normalize("NFC", res.text or "")
+    md_nfc = unicodedata.normalize("NFC", res.markdown or text_nfc)
+    lines = [ln for ln in text_nfc.splitlines() if ln.strip()]
+    company = vn_ocr.detect_company(lines, src.name)
+
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    out_dir = _make_output_dir(output_root, src.stem, date_str)
+
+    archived_original = out_dir / src.name
+    if copy_original:
+        shutil.copy2(src, archived_original)
+    else:
+        shutil.move(str(src), str(archived_original))
+
+    meta: Dict[str, Any] = {
+        "type": res.file_type,
+        "engine": res.engine,
+        "endpoint": res.endpoint,
+        "mode": ctx.mode,
+        "pages": int(res.pages),
+        "duration": duration,
+        "company": company,
+        "source_file": str(src),
+        "archived_original": str(archived_original),
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "char_count": len(text_nfc),
+        "diacritics_count": vn_ocr.count_vietnamese_diacritics(text_nfc),
+    }
+    if res.extra:
+        meta["extra"] = res.extra
+
+    md_header = (
+        f"# {src.name}\n\n"
+        f"- **Type**: `{meta['type']}`\n"
+        f"- **Engine**: `{meta['engine']}`\n"
+        f"- **Endpoint**: `{meta['endpoint']}`\n"
+        f"- **Mode**: `{meta['mode']}`\n"
+        f"- **Pages**: {meta['pages']}\n"
+        f"- **Company**: {meta['company']}\n"
+        f"- **Duration**: {meta['duration']}s\n\n"
+        "---\n\n"
+    )
+    (out_dir / "result.md").write_text(md_header + md_nfc + "\n", encoding="utf-8")
+    (out_dir / "result.txt").write_text(text_nfc + "\n", encoding="utf-8")
+
+    if hermes_feed_root is not None:
+        feed_file, index_file = write_hermes_feed(
+            feed_root=hermes_feed_root,
+            src_name=src.name,
+            stem=src.stem,
+            date_str=date_str,
+            meta=meta,
+            body_text=md_nfc,
+            plain_text=text_nfc,
+        )
+        meta["hermes_feed_file"] = str(feed_file)
+        meta["hermes_index_file"] = str(index_file)
+
+    (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    return {"output_dir": str(out_dir), "meta": meta}
+
+
+def collect_inputs(targets: List[str], failed_root: Optional[Path] = None) -> List[Path]:
+    files: List[Path] = []
+    failed_resolved = failed_root.expanduser().resolve() if failed_root is not None else None
+    for raw in targets:
+        p = Path(raw).expanduser().resolve()
+        if p.is_file():
+            files.append(p)
+        elif p.is_dir():
+            if failed_resolved is not None:
+                try:
+                    p.relative_to(failed_resolved)
+                    continue
+                except ValueError:
+                    pass
+            for child in sorted(p.iterdir()):
+                if child.is_file() and not child.name.startswith("."):
+                    files.append(child)
+        else:
+            raise FileNotFoundError(f"Path not found: {p}")
+    return files
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ocr-router",
+        description="Unified one-shot OCR router (local / online / auto) with pluggable format handlers.",
+    )
+    parser.add_argument("targets", nargs="*", help="Input file(s) or directory to process")
+    parser.add_argument(
+        "--config",
+        default=str(DEFAULT_CONFIG_PATH),
+        help="Path to TOML config (default: ~/.config/ocr/config.toml)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["auto", "local", "online"],
+        default=None,
+        help="Override mode from config.toml (default: auto)",
+    )
+    parser.add_argument(
+        "--paddle",
+        action="store_true",
+        help="Use PaddleOCR instead of Tesseract for local OCR",
+    )
+    parser.add_argument(
+        "--output-root",
+        default=None,
+        help="Override output root directory (default: ~/OCR/Scanned)",
+    )
+    parser.add_argument(
+        "--failed-root",
+        default=None,
+        help="Override failed files root directory (default: ~/OCR/Failed)",
+    )
+    parser.add_argument(
+        "--hermes-feed-root",
+        default=None,
+        help="Override Hermes data feed root directory (default: ~/.hermes/ocr-data)",
+    )
+    parser.add_argument(
+        "--no-hermes-feed",
+        action="store_true",
+        help="Skip writing to the Hermes data feed folder and INDEX.md",
+    )
+    parser.add_argument(
+        "--copy",
+        action="store_true",
+        help="Copy original file into output/failed folder instead of moving it",
+    )
+    parser.add_argument(
+        "--list-handlers",
+        action="store_true",
+        help="Print registered file-type handlers and exit",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON summary",
+    )
+    args = parser.parse_args(argv)
+
+    cfg = load_config(Path(args.config).expanduser())
+    attach_ocr_tools_venv(cfg)
+    load_external_handlers(Path(cfg["paths"]["handlers_dir"]).expanduser())
+
+    if args.list_handlers:
+        by_type: Dict[str, List[str]] = {}
+        for ext, spec in sorted(HANDLER_REGISTRY.items()):
+            by_type.setdefault(spec.file_type, []).append(ext)
+        if args.json:
+            print(json.dumps(by_type, indent=2))
+        else:
+            for ftype, exts in sorted(by_type.items()):
+                print(f"{ftype}: {', '.join(exts)}")
+        return 0
+
+    if not args.targets:
+        parser.print_help()
+        return 2
+
+    mode = args.mode or str(cfg.get("default_mode", "auto"))
+    output_root = Path(args.output_root or cfg["paths"]["output_root"]).expanduser()
+    failed_root = Path(args.failed_root or cfg["paths"].get("failed_root", "~/OCR/Failed")).expanduser()
+    hermes_feed_root: Optional[Path] = (
+        None
+        if args.no_hermes_feed
+        else Path(args.hermes_feed_root or cfg["paths"].get("hermes_feed_root", "~/.hermes/ocr-data")).expanduser()
+    )
+
+    ai_manager = GeminiWeb2ApiManager(cfg)
+    ctx = RouterContext(cfg=cfg, mode=mode, use_paddle=args.paddle, ai_manager=ai_manager)
+
+    def _sig_handler(signum: int, _frame: Any) -> None:
+        ai_manager.stop_if_started()
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _sig_handler)
+    signal.signal(signal.SIGINT, _sig_handler)
+
+    results: List[Dict[str, Any]] = []
+    exit_code = 0
+    try:
+        files = collect_inputs(args.targets, failed_root=failed_root)
+        if not files:
+            print("No input files found.", file=sys.stderr)
+            return 1
+        for fpath in files:
+            try:
+                rec = route_file(
+                    fpath,
+                    ctx,
+                    output_root,
+                    copy_original=args.copy,
+                    failed_root=failed_root,
+                    hermes_feed_root=hermes_feed_root,
+                )
+                if "error" in rec:
+                    exit_code = 1
+                results.append(rec)
+            except Exception as exc:
+                exit_code = 1
+                results.append({"source_file": str(fpath), "error": str(exc)})
+    finally:
+        ctx.cleanup()
+        ai_manager.stop_if_started()
+
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        for item in results:
+            if "error" in item:
+                extra_dst = f" -> {item['failed_path']}" if item.get("failed_path") else ""
+                print(f"FAILED {item['source_file']}{extra_dst}: {item['error']}", file=sys.stderr)
+            else:
+                m = item["meta"]
+                print(
+                    f"OK {Path(m['source_file']).name} -> {item['output_dir']} "
+                    f"(type={m['type']}, engine={m['engine']}, endpoint={m['endpoint']}, "
+                    f"pages={m['pages']}, company={m['company']}, duration={m['duration']}s)"
+                )
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

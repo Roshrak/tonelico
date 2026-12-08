@@ -1,0 +1,6 @@
+name: vision-pool-guard
+version: 1.0.0
+description: "Hard guard: blocks vision_analyze if routed to agy.hh18.dpdns.org, serializes vision calls, caps per-turn spam, and downscales oversized PNGs (>700KB) to JPEG."
+author: "Tonelico/Morgan"
+hooks:
+  - pre_tool_call

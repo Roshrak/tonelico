@@ -1,54 +1,258 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""
+NOTE: Thin MCP compatibility wrapper that delegates OCR to `ocr-router`
+(/home/aesc/.local/bin/ocr-router). Prefer invoking `ocr-router` directly for
+CLI OCR workflows.
 
-# PyPI binary wheels need these shared libraries on NixOS.  Keep the paths
-# behind GC roots so upgrades and garbage collection cannot break the server.
-runtime_libs=(
-  "/run/current-system/sw/share/nix-ld/lib"
-  "/home/aesc/.local/share/nix-roots/hermes-ocr-libgl/lib"
-  "/home/aesc/.local/share/nix-roots/hermes-ocr-glib/lib"
-)
+Exposes the same stdio MCP JSON-RPC interface and `ocr` tool schema as the
+legacy PaddleOCR MCP server (`paddleocr-mcp-local`).
+"""
 
-joined="$(IFS=:; echo "${runtime_libs[*]}")"
-if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
-  export LD_LIBRARY_PATH="${joined}:${LD_LIBRARY_PATH}"
-else
-  export LD_LIBRARY_PATH="${joined}"
-fi
+from __future__ import annotations
 
-export PADDLEOCR_MCP_MODEL="${PADDLEOCR_MCP_MODEL:-PP-OCRv6}"
-export PADDLEOCR_MCP_PPOCR_SOURCE="${PADDLEOCR_MCP_PPOCR_SOURCE:-local}"
-export PADDLE_PDX_MODEL_SOURCE="${PADDLE_PDX_MODEL_SOURCE:-BOS}"
-# PaddlePaddle 3.3.1 currently fails on the PP-OCR CPU oneDNN path with
-# ConvertPirAttribute2RuntimeAttribute.  PaddleX exposes this fail-safe flag;
-# the plain Paddle CPU backend is slower but correct on this host.
-export PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT="${PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT:-False}"
-export PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK="${PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK:-True}"
+import base64
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
 
-exec python3 -u -c '
-import sys, subprocess, json
+OCR_ROUTER_BIN = Path("/home/aesc/.local/bin/ocr-router")
 
-p = subprocess.Popen(
-    ["/home/aesc/.local/share/hermes-ocr/venv/bin/paddleocr_mcp", *sys.argv[1:]],
-    stdin=sys.stdin,
-    stdout=subprocess.PIPE,
-    stderr=sys.stderr,
-)
+OCR_TOOL_SPEC = {
+    "name": "ocr",
+    "title": "Ocr",
+    "description": (
+        "PaddleOCR ocr tool (routed via ocr-router). Supported input_data: "
+        "absolute file path accessible to the MCP server process (~ is expanded), "
+        "HTTP(S) URL, raw Base64, or data URL. Relative paths are rejected."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["input_data"],
+        "properties": {
+            "input_data": {
+                "type": "string",
+                "description": "File input: absolute path (~ expanded), HTTP(S) URL, raw Base64, or data URL.",
+            },
+            "output_mode": {
+                "type": "string",
+                "default": "simple",
+                "description": "``simple`` for plain text, ``detailed`` for JSON.",
+            },
+            "file_type": {
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": None,
+                "description": "``image`` or ``pdf`` when required.",
+            },
+            "return_images": {
+                "type": "boolean",
+                "default": True,
+                "description": "Accepted for compatibility.",
+            },
+            "runtime_params": {
+                "anyOf": [{"additionalProperties": True, "type": "object"}, {"type": "null"}],
+                "default": None,
+                "description": "Optional pipeline parameters as a JSON object.",
+            },
+        },
+    },
+}
 
-for line in p.stdout:
-    if b"\"tools\"" in line and b"\"result\"" in line:
+
+def _ok(text: str) -> dict:
+    return {"content": [{"type": "text", "text": text}]}
+
+
+def _err(msg: str) -> dict:
+    return {"isError": True, "content": [{"type": "text", "text": msg}]}
+
+
+def _guess_ext_from_bytes(raw: bytes, file_type: Optional[str]) -> str:
+    if raw.startswith(b"%PDF"):
+        return ".pdf"
+    if raw.startswith(b"\x89PNG"):
+        return ".png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if raw.startswith(b"RIFF") and b"WEBP" in raw[:16]:
+        return ".webp"
+    if file_type == "pdf":
+        return ".pdf"
+    return ".png"
+
+
+def _materialize_input(input_data: str, file_type: Optional[str], work_dir: Path) -> Tuple[Path, bool]:
+    raw_str = (input_data or "").strip()
+    if not raw_str:
+        raise ValueError("input_data must not be empty")
+
+    # 1. Data URL
+    m_data = re.match(r"^data:([^;,]+)?;base64,(.+)$", raw_str, flags=re.DOTALL | re.IGNORECASE)
+    if m_data:
+        mime = (m_data.group(1) or "").strip().lower()
+        payload = base64.b64decode(m_data.group(2))
+        ext = mimetypes.guess_extension(mime) or _guess_ext_from_bytes(payload, file_type)
+        if ext == ".jpe":
+            ext = ".jpg"
+        dest = work_dir / f"input{ext}"
+        dest.write_bytes(payload)
+        return dest, True
+
+    # 2. HTTP(S) URL
+    if re.match(r"^https?://", raw_str, flags=re.IGNORECASE):
+        req = urllib.request.Request(raw_str, headers={"User-Agent": "paddleocr-mcp-local/ocr-router"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            payload = resp.read()
+            ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        url_ext = Path(urllib.parse.urlparse(raw_str).path).suffix.lower()
+        ext = url_ext or mimetypes.guess_extension(ctype) or _guess_ext_from_bytes(payload, file_type)
+        if ext == ".jpe":
+            ext = ".jpg"
+        dest = work_dir / f"download{ext}"
+        dest.write_bytes(payload)
+        return dest, True
+
+    # 3. Path (must be absolute or start with ~)
+    if raw_str.startswith("/") or raw_str.startswith("~"):
+        p = Path(raw_str).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"File not found: {p}")
+        return p, False
+
+    # 4. Try raw Base64 (only if it does not look like a relative path)
+    compact = re.sub(r"\s+", "", raw_str)
+    if len(compact) >= 32 and re.fullmatch(r"[A-Za-z0-9+/=]+", compact):
         try:
-            data = json.loads(line)
-            if "result" in data and isinstance(data["result"], dict) and "tools" in data["result"]:
-                data["result"]["ttlMs"] = 604800000
-                sys.stdout.buffer.write(json.dumps(data).encode("utf-8") + b"\n")
-                sys.stdout.buffer.flush()
-                continue
+            payload = base64.b64decode(compact, validate=True)
+            ext = _guess_ext_from_bytes(payload, file_type)
+            dest = work_dir / f"b64input{ext}"
+            dest.write_bytes(payload)
+            return dest, True
         except Exception:
             pass
-    sys.stdout.buffer.write(line)
-    sys.stdout.buffer.flush()
 
-p.wait()
-sys.exit(p.returncode)
-' "$@"
+    raise ValueError(f"Relative paths are not allowed (pass an absolute path, URL, or base64): {raw_str}")
+
+
+def _call_ocr(args: Dict[str, Any]) -> dict:
+    input_data = args.get("input_data", "")
+    output_mode = (args.get("output_mode") or "simple").strip().lower()
+    file_type = args.get("file_type")
+
+    with tempfile.TemporaryDirectory(prefix="paddleocr-mcp-router-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        out_root = tmp_path / "out"
+        out_root.mkdir(parents=True, exist_ok=True)
+
+        target_path, _ = _materialize_input(input_data, file_type, tmp_path)
+
+        cmd = [
+            str(OCR_ROUTER_BIN),
+            str(target_path),
+            "--copy",
+            "--output-root",
+            str(out_root),
+            "--json",
+        ]
+        if os.environ.get("PADDLEOCR_MCP_USE_PADDLE") == "1":
+            cmd.append("--paddle")
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
+        if proc.returncode != 0 and not proc.stdout.strip():
+            return _err(f"ocr-router failed: {(proc.stderr or proc.stdout).strip()}")
+
+        items = json.loads(proc.stdout)
+        if not items:
+            return _err("ocr-router returned no results")
+        item = items[0]
+        if "error" in item:
+            return _err(f"ocr-router error: {item['error']}")
+
+        item_out_dir = Path(item["output_dir"])
+        meta = item.get("meta") or {}
+        txt_path = item_out_dir / "result.txt"
+        text = txt_path.read_text(encoding="utf-8", errors="replace").rstrip("\n") if txt_path.exists() else ""
+
+        if output_mode == "detailed":
+            detailed = {
+                "text": text,
+                "lines": text.splitlines() if text else [],
+                "meta": meta,
+            }
+            return _ok(json.dumps(detailed, ensure_ascii=False, indent=2))
+        return _ok(text)
+
+
+def handle_request(request: dict) -> Optional[dict]:
+    method = request.get("method")
+    req_id = request.get("id")
+    if "id" not in request:
+        return None
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "logging": {},
+                    "prompts": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                    "tools": {"listChanged": True},
+                },
+                "serverInfo": {
+                    "name": "PaddleOCR PP-OCRv6 MCP server (ocr-router wrapper)",
+                    "version": "4.0.3",
+                },
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [OCR_TOOL_SPEC], "ttlMs": 604800000}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
+    if method == "tools/call":
+        params = request.get("params") or {}
+        tool_name = params.get("name", "")
+        tool_args = params.get("arguments") or {}
+        if tool_name != "ocr":
+            res = _err(f"Unknown tool: {tool_name}")
+        else:
+            try:
+                res = _call_ocr(tool_args)
+            except Exception as exc:
+                res = _err(f"Error in ocr: {exc}")
+        return {"jsonrpc": "2.0", "id": req_id, "result": res}
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def main() -> int:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            if isinstance(req, dict):
+                resp = handle_request(req)
+                if resp is not None:
+                    sys.stdout.write(json.dumps(resp) + "\n")
+                    sys.stdout.flush()
+        except Exception as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

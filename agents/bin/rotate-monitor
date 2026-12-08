@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""rotate-monitor: rotate the second (external) monitor by 90 degrees on any desktop/compositor.
+
+  rotate-monitor next|prev|0|90|180|270|ensure|status  [-o OUTPUT] [--dry-run] [-q]
+
+Degrees mean "rotate the picture clockwise" (sway's `transform 90`; xrandr's `--rotate right`).
+The chosen rotation is remembered in ~/.local/state/rotate-monitor/state.json so `ensure` (used by the
+keep-portrait service after a sway reload) can put it back.
+
+Backends (auto-detected, override with ROTATE_MONITOR_BACKEND=...):
+  sway       swaymsg                (verified live; also places the two screens side by side)
+  hyprland   hyprctl                (command shape only, not verified live)
+  niri       niri msg               (not verified live)
+  wlr        wlr-randr              (any wlroots compositor, e.g. river/labwc/mango; not verified live)
+  kde        kscreen-doctor         (not verified live)
+  xrandr     xrandr                 (X11 sessions; not verified live)
+Default output: the first output that is not the internal panel (eDP/LVDS/DSI).
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+UID = os.getuid()
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{UID}")
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "rotate-monitor" / "state.json"
+ORDER = [0, 90, 180, 270]
+INTERNAL = re.compile(r"^(eDP|LVDS|DSI)", re.IGNORECASE)
+NAME = {0: "normal", 90: "90", 180: "180", 270: "270"}
+HYPR = {0: 0, 90: 1, 180: 2, 270: 3}
+XRANDR = {0: "normal", 90: "right", 180: "inverted", 270: "left"}
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"rotate-monitor: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run(cmd: list[str], dry: bool, check: bool = True) -> str:
+    if dry:
+        print("would run:", " ".join(cmd))
+        return ""
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        die(f"{' '.join(cmd[:3])} failed: {(p.stderr or p.stdout).strip()[:200]}")
+    return p.stdout
+
+
+# ------------------------------------------------------------------ backend detection
+def _is_socket(path: str) -> bool:
+    try:
+        return bool(path) and stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def _sway_alive(sock: str) -> bool:
+    if not (_is_socket(sock) and shutil.which("swaymsg")):
+        return False
+    try:
+        p = subprocess.run(["swaymsg", "-s", sock, "-t", "get_version"],
+                           capture_output=True, text=True, timeout=2)
+        return p.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _hypr_alive(sig: str) -> bool:
+    if not (sig and shutil.which("hyprctl")):
+        return False
+    if not _is_socket(str(RUNTIME / "hypr" / sig / ".socket.sock")):
+        return False
+    try:
+        env = {**os.environ, "HYPRLAND_INSTANCE_SIGNATURE": sig}
+        p = subprocess.run(["hyprctl", "version"], env=env,
+                           capture_output=True, text=True, timeout=2)
+        return p.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _niri_alive(sock: str) -> bool:
+    if not (_is_socket(sock) and shutil.which("niri")):
+        return False
+    try:
+        env = {**os.environ, "NIRI_SOCKET": sock}
+        p = subprocess.run(["niri", "msg", "version"], env=env,
+                           capture_output=True, text=True, timeout=2)
+        return p.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def discover_sway_sock() -> str | None:
+    env_sock = os.environ.get("SWAYSOCK", "")
+    if env_sock:
+        if _sway_alive(env_sock):
+            return env_sock
+        os.environ.pop("SWAYSOCK", None)  # stale socket from before a restart: rediscover
+    socks = sorted(glob.glob(str(RUNTIME / "sway-ipc.*.sock")), key=_mtime, reverse=True)
+    for sock in socks:
+        if _sway_alive(sock):
+            os.environ["SWAYSOCK"] = sock
+            return sock
+    return None
+
+
+def discover_hyprland_sig() -> str | None:
+    env_sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    if env_sig:
+        if _hypr_alive(env_sig):
+            return env_sig
+        os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)  # stale signature: rediscover
+    socks = sorted(glob.glob(str(RUNTIME / "hypr/*/.socket.sock")), key=_mtime, reverse=True)
+    for sock in socks:
+        sig = Path(sock).parent.name
+        if _hypr_alive(sig):
+            os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+            return sig
+    return None
+
+
+def discover_niri_sock() -> str | None:
+    env_sock = os.environ.get("NIRI_SOCKET", "")
+    if env_sock:
+        if _niri_alive(env_sock):
+            return env_sock
+        os.environ.pop("NIRI_SOCKET", None)
+    socks = sorted(glob.glob(str(RUNTIME / "niri.*.sock")), key=_mtime, reverse=True)
+    for sock in socks:
+        if _niri_alive(sock):
+            os.environ["NIRI_SOCKET"] = sock
+            return sock
+    return None
+
+
+def detect() -> str:
+    forced = os.environ.get("ROTATE_MONITOR_BACKEND")
+    if forced:
+        if forced == "sway":
+            discover_sway_sock()
+        elif forced == "hyprland":
+            discover_hyprland_sig()
+        elif forced == "niri":
+            discover_niri_sock()
+        return forced
+    if os.environ.get("SWAYSOCK") and _sway_alive(os.environ["SWAYSOCK"]):
+        return "sway"
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and _hypr_alive(os.environ["HYPRLAND_INSTANCE_SIGNATURE"]):
+        return "hyprland"
+    if os.environ.get("NIRI_SOCKET") and _niri_alive(os.environ["NIRI_SOCKET"]):
+        return "niri"
+    if discover_sway_sock():
+        return "sway"
+    if discover_hyprland_sig():
+        return "hyprland"
+    if discover_niri_sock():
+        return "niri"
+    desk = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    if "kde" in desk and shutil.which("kscreen-doctor"):
+        return "kde"
+    wl = os.environ.get("WAYLAND_DISPLAY") or (Path(glob.glob(str(RUNTIME / "wayland-*[0-9]"))[0]).name
+                                               if glob.glob(str(RUNTIME / "wayland-*[0-9]")) else "")
+    if wl and shutil.which("wlr-randr"):
+        os.environ["WAYLAND_DISPLAY"] = wl
+        if subprocess.run(["wlr-randr"], capture_output=True).returncode == 0:
+            return "wlr"
+    if os.environ.get("DISPLAY") and shutil.which("xrandr"):
+        return "xrandr"
+    die("no supported compositor found (sway, hyprland, niri, wlroots, KDE or X11 needed)")
+    return ""
+
+
+# ------------------------------------------------------------------ sway (verified)
+def sway_outputs() -> list[dict]:
+    return json.loads(run(["swaymsg", "-t", "get_outputs", "-r"], False))
+
+
+def sway_degrees(o: dict) -> int:
+    t = str(o.get("transform", "normal"))
+    return {"normal": 0, "90": 90, "180": 180, "270": 270}.get(t, 0)
+
+
+def pick_output(outs: list[str], wanted: str | None) -> str:
+    if wanted:
+        return wanted
+    ext = [n for n in outs if not INTERNAL.match(n)]
+    if not ext:
+        die("no external monitor found (only the internal screen is active)", 2)
+    return ext[0]
+
+
+def sway_layout(ext: dict, deg: int, others: list[dict]) -> list[tuple[str, int, int]]:
+    """Side by side, external on the left, both vertically centred. Returns [(name, x, y)]."""
+    mode = ext.get("current_mode") or {"width": ext["rect"]["width"], "height": ext["rect"]["height"]}
+    w, h = (mode["height"], mode["width"]) if deg in (90, 270) else (mode["width"], mode["height"])
+    if len(others) != 1:
+        return [(ext["name"], ext["rect"]["x"], ext["rect"]["y"])]
+    o = others[0]
+    ow, oh = o["rect"]["width"], o["rect"]["height"]
+    top = max(h, oh)
+    return [(ext["name"], 0, (top - h) // 2), (o["name"], w, (top - oh) // 2)]
+
+
+def _fmt_scale(scale: float | int) -> str:
+    val = float(scale)
+    return str(int(val)) if val.is_integer() else f"{val:g}"
+
+
+def _hypr_logical_size(m: dict, transform: int) -> tuple[int, int]:
+    scale = float(m.get("scale") or 1)
+    w = round(m["width"] / scale)
+    h = round(m["height"] / scale)
+    return (h, w) if transform in (1, 3, 5, 7) else (w, h)
+
+
+def hypr_layout(ext: dict, deg: int, others: list[dict]) -> list[tuple[dict, int, int, int]]:
+    """Side by side, external on the left, both vertically centred. Returns [(monitor, x, y, transform)]."""
+    ext_t = HYPR[deg]
+    w, h = _hypr_logical_size(ext, ext_t)
+    if len(others) != 1:
+        return [(ext, int(ext.get("x", 0)), int(ext.get("y", 0)), ext_t)]
+    o = others[0]
+    other_t = int(o.get("transform", 0))
+    ow, oh = _hypr_logical_size(o, other_t)
+    top = max(h, oh)
+    return [
+        (ext, 0, (top - h) // 2, ext_t),
+        (o, w, (top - oh) // 2, other_t),
+    ]
+
+
+def hypr_monitor_lua(name: str, pos: str, scale: float | int, transform: int) -> str:
+    return (
+        f'hl.monitor({{ output = {json.dumps(name)}, mode = "preferred", '
+        f'position = {json.dumps(pos)}, scale = {_fmt_scale(scale)}, transform = {transform} }})'
+    )
+
+
+# ------------------------------------------------------------------ apply / read per backend
+def current_degrees(backend: str, name: str) -> int | None:
+    try:
+        if backend == "sway":
+            for o in sway_outputs():
+                if o["name"] == name:
+                    return sway_degrees(o)
+        elif backend == "hyprland":
+            for m in json.loads(run(["hyprctl", "monitors", "-j"], False)):
+                if m["name"] == name:
+                    return {v: k for k, v in HYPR.items()}.get(m.get("transform", 0), 0)
+        elif backend == "wlr":
+            for o in json.loads(run(["wlr-randr", "--json"], False)):
+                if o["name"] == name:
+                    return {"normal": 0, "90": 90, "180": 180, "270": 270}.get(str(o.get("transform", "normal")), 0)
+    except SystemExit:
+        raise
+    except Exception:
+        return None
+    return None
+
+
+def apply(backend: str, name: str, deg: int, dry: bool) -> None:
+    if backend == "sway":
+        run(["swaymsg", "output", name, "transform", NAME[deg]], dry)
+        if not dry:
+            outs = sway_outputs()
+            ext = next((o for o in outs if o["name"] == name), None)
+            others = [o for o in outs if o["name"] != name and o.get("active")]
+            if ext:
+                for n, x, y in sway_layout(ext, deg, others):
+                    run(["swaymsg", "output", n, "position", str(x), str(y)], dry)
+    elif backend == "hyprland":
+        forced_dry = dry and bool(os.environ.get("ROTATE_MONITOR_BACKEND"))
+        mons = [] if forced_dry else [m for m in json.loads(run(["hyprctl", "monitors", "-j"], False))
+                                      if not m.get("disabled")]
+        ext = next((m for m in mons if m["name"] == name), None)
+        if ext:
+            others = [m for m in mons if m["name"] != name]
+            calls = [
+                hypr_monitor_lua(m["name"], f"{x}x{y}", m.get("scale", 1), t)
+                for m, x, y, t in hypr_layout(ext, deg, others)
+            ]
+            lua = "; ".join(calls)
+        else:
+            lua = hypr_monitor_lua(name, "auto", 1, HYPR[deg])
+        out = run(["hyprctl", "eval", lua], dry)
+        if not dry and out.strip() != "ok":
+            die(f"hyprctl eval failed: {out.strip()[:200] or 'empty response'}")
+    elif backend == "niri":
+        run(["niri", "msg", "output", name, "transform", NAME[deg]], dry)
+    elif backend == "wlr":
+        run(["wlr-randr", "--output", name, "--transform", NAME[deg]], dry)
+    elif backend == "kde":
+        run(["kscreen-doctor", f"output.{name}.rotation.{XRANDR[deg]}"], dry)
+    elif backend == "xrandr":
+        run(["xrandr", "--output", name, "--rotate", XRANDR[deg]], dry)
+    else:
+        die(f"unknown backend {backend}")
+
+
+def list_outputs(backend: str) -> list[str]:
+    if backend == "sway":
+        return [o["name"] for o in sway_outputs() if o.get("active")]
+    if backend == "hyprland":
+        return [m["name"] for m in json.loads(run(["hyprctl", "monitors", "-j"], False))]
+    if backend == "wlr":
+        return [o["name"] for o in json.loads(run(["wlr-randr", "--json"], False)) if o.get("enabled", True)]
+    if backend == "niri":
+        txt = run(["niri", "msg", "--json", "outputs"], False)
+        return list(json.loads(txt).keys())
+    if backend == "xrandr":
+        return [ln.split()[0] for ln in run(["xrandr", "--query"], False).splitlines() if " connected" in ln]
+    if backend == "kde":
+        return re.findall(r"Output: \d+ (\S+)", re.sub(r"\x1b\[[0-9;]*m", "", run(["kscreen-doctor", "-o"], False)))
+    return []
+
+
+# ------------------------------------------------------------------ state
+def load_state() -> dict:
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(st, indent=1))
+
+
+def notify(text: str) -> None:
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-t", "1500", "-a", "rotate-monitor", "Monitor", text],
+                       capture_output=True, timeout=5)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("action", nargs="?", default="next",
+                    choices=["next", "prev", "0", "90", "180", "270", "ensure", "status"])
+    ap.add_argument("-o", "--output", help="output name (default: the external monitor)")
+    ap.add_argument("--dry-run", action="store_true", help="print the commands instead of running them")
+    ap.add_argument("-q", "--quiet", action="store_true")
+    a = ap.parse_args()
+
+    backend = detect()
+    forced_dry = a.dry_run and bool(os.environ.get("ROTATE_MONITOR_BACKEND"))
+    name = a.output or ("HDMI-A-1" if forced_dry else pick_output(list_outputs(backend), None))
+    st = load_state()
+    # A dry run on a compositor that isn't the live one must not try to talk to it.
+    cur = None if (a.dry_run and os.environ.get("ROTATE_MONITOR_BACKEND")) else current_degrees(backend, name)
+
+    if a.action == "status":
+        print(json.dumps({"backend": backend, "output": name, "current_degrees": cur,
+                          "remembered_degrees": st.get(name)}))
+        return
+    if a.action == "ensure":
+        want = st.get(name)
+        if want is None or cur == want:
+            return
+        deg = want
+    else:
+        base = st.get(name, cur if cur is not None else 0)
+        if a.action == "next":
+            deg = ORDER[(ORDER.index(base) + 1) % 4]
+        elif a.action == "prev":
+            deg = ORDER[(ORDER.index(base) - 1) % 4]
+        else:
+            deg = int(a.action)
+    apply(backend, name, deg, a.dry_run)
+    if not a.dry_run:
+        st[name] = deg
+        save_state(st)
+        if not a.quiet and a.action != "ensure":
+            notify(f"{name} rotated to {deg}°")
+    if not a.quiet:
+        print(f"{name}: {deg}° via {backend}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""MCP server for Document Processing, Reading, OCR Scanning, and Archive Management."""
+"""
+NOTE: OCR operations in this MCP server delegate to `ocr-router`
+(/home/aesc/.local/bin/ocr-router) directly (for `doc_ocr_file` / empty-PDF
+fallback) and via `scan_work_files.py` (for `doc_scan_work_files`).
+Prefer invoking `ocr-router` directly for standalone CLI OCR workflows.
+
+MCP server for Document Processing, Reading, OCR Scanning, and Archive Management.
+"""
 
 from __future__ import annotations
 
 import csv
 import hashlib
 import json
-import os
 import re
-import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
@@ -21,7 +27,11 @@ DEFAULT_WORK_DIR = Path("/home/aesc/work files")
 DEFAULT_SCANNED_DIR = Path("/home/aesc/scanned result")
 DEFAULT_ORIGINAL_DIR = Path("/home/aesc/original file")
 SCAN_SCRIPT = Path("/home/aesc/.local/bin/scan_work_files.py")
+OCR_ROUTER_BIN = Path("/home/aesc/.local/bin/ocr-router")
 OCR_PYTHON = Path("/home/aesc/.local/share/hermes-ocr/venv/bin/python")
+
+sys.path.insert(0, "/home/aesc/.local/lib")
+import vn_ocr  # noqa: E402
 
 
 def _ok(data: Any) -> dict:
@@ -95,7 +105,6 @@ def _read_xlsx_or_csv(file_path: Path, max_rows: int = 500) -> dict:
                 rows.append(row)
         return {"sheets": {"CSV": rows}, "sheet_names": ["CSV"]}
 
-    # Parse XLSX directly via zipfile + sharedStrings.xml + sheet*.xml (zero external deps)
     with zipfile.ZipFile(file_path) as z:
         shared_strings: List[str] = []
         if "xl/sharedStrings.xml" in z.namelist():
@@ -141,7 +150,12 @@ def _read_xlsx_or_csv(file_path: Path, max_rows: int = 500) -> dict:
         return {"sheet_names": sheet_names, "sheets": sheets_data}
 
 
-def _write_minimal_docx(output_path: Path, title: str, paragraphs: List[str], table_rows: List[List[str]] | None = None) -> None:
+def _write_minimal_docx(
+    output_path: Path,
+    title: str,
+    paragraphs: List[str],
+    table_rows: List[List[str]] | None = None,
+) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     content_types = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -179,12 +193,50 @@ def _write_minimal_docx(output_path: Path, title: str, paragraphs: List[str], ta
         z.writestr("word/document.xml", doc_xml)
 
 
+def _ocr_file_via_router(fpath: Path) -> dict:
+    with tempfile.TemporaryDirectory(prefix="doc-scanner-router-") as tmp_out:
+        res = subprocess.run(
+            [str(OCR_ROUTER_BIN), str(fpath), "--copy", "--output-root", tmp_out, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if res.returncode != 0 and not res.stdout.strip():
+            return _err(f"OCR error: {res.stderr or res.stdout}")
+        try:
+            items = json.loads(res.stdout)
+            if not items:
+                return _err("OCR error: ocr-router returned no results")
+            item = items[0]
+            if "error" in item:
+                return _err(f"OCR error: {item['error']}")
+            out_dir = Path(item["output_dir"])
+            meta = item.get("meta") or {}
+            txt_path = out_dir / "result.txt"
+            text = txt_path.read_text(encoding="utf-8", errors="replace").rstrip("\n") if txt_path.exists() else ""
+            lines = text.splitlines() if text else []
+            entities = vn_ocr.extract_vietnamese_entities(text, fpath.name)
+            company = meta.get("company") or entities.get("company", "Unsorted")
+            entities["company"] = company
+            return _ok(
+                {
+                    "file": str(fpath),
+                    "detected_company": company,
+                    "line_count": len(lines),
+                    "lines": lines,
+                    "entities": entities,
+                }
+            )
+        except Exception:
+            return _ok({"raw_output": res.stdout})
+
+
 class DocScannerMcpServer:
     def list_tools(self) -> list[dict]:
         return [
             {
                 "name": "doc_scan_work_files",
-                "description": "Run ~/.local/bin/scan_work_files.py on demand to OCR files in ~/work files, sort transcripts into ~/scanned result/<YYYY-MM-DD>/<Company>/, and archive originals.",
+                "description": "Run ~/.local/bin/scan_work_files.py (via ocr-router) on demand to OCR files in ~/work files, sort transcripts into ~/scanned result/<YYYY-MM-DD>/<Company>/, and archive originals.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -194,7 +246,7 @@ class DocScannerMcpServer:
             },
             {
                 "name": "doc_ocr_file",
-                "description": "Extract text and detect company/entity from a single image, PDF, DOCX, or ODT file using local PaddleOCR/PaddleX.",
+                "description": "Extract text and detect company/entity from a single image, PDF, DOCX, or ODT file via ocr-router.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -233,7 +285,7 @@ class DocScannerMcpServer:
                     "type": "object",
                     "properties": {
                         "file_path": {"type": "string", "description": "Absolute path to PDF file"},
-                        "ocr_if_empty": {"type": "boolean", "description": "Run PaddleOCR if PDF has no embedded text layer (default false)"},
+                        "ocr_if_empty": {"type": "boolean", "description": "Run ocr-router if PDF has no embedded text layer (default false)"},
                     },
                     "required": ["file_path"],
                 },
@@ -409,13 +461,15 @@ class DocScannerMcpServer:
             if name == "doc_scan_work_files":
                 cmd = [str(SCAN_SCRIPT)]
                 if args.get("input_dir"):
-                    cmd.append(str(args["input_dir"]))
+                    cmd.extend(["--input-dir", str(args["input_dir"])])
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-                return _ok({
-                    "exit_code": res.returncode,
-                    "stdout": res.stdout,
-                    "stderr": res.stderr,
-                })
+                return _ok(
+                    {
+                        "exit_code": res.returncode,
+                        "stdout": res.stdout,
+                        "stderr": res.stderr,
+                    }
+                )
 
             elif name == "doc_ocr_file":
                 fpath = Path(args["file_path"]).expanduser().resolve()
@@ -428,26 +482,7 @@ class DocScannerMcpServer:
                 if suffix == ".odt":
                     data = _read_odt_structured(fpath)
                     return _ok({"file": str(fpath), "type": "odt", **data})
-                code = f"""
-import sys, json
-from pathlib import Path
-sys.path.insert(0, "/home/aesc/.local/bin")
-import scan_work_files as swf
-p = Path({json.dumps(str(fpath))})
-if p.suffix.lower() == ".pdf":
-    lines = swf.extract_text_from_pdf(p)
-else:
-    lines = swf.extract_text_from_image(p)
-company = swf.detect_company(lines, p.name)
-print(json.dumps({{"file": str(p), "detected_company": company, "line_count": len(lines), "lines": lines}}, ensure_ascii=False))
-"""
-                res = subprocess.run([str(OCR_PYTHON), "-c", code], capture_output=True, text=True, timeout=300)
-                if res.returncode != 0:
-                    return _err(f"OCR error: {res.stderr or res.stdout}")
-                for line in reversed(res.stdout.splitlines()):
-                    if line.startswith("{"):
-                        return _ok(json.loads(line))
-                return _ok({"raw_output": res.stdout})
+                return _ocr_file_via_router(fpath)
 
             elif name == "doc_list_scanned_results":
                 date_filter = args.get("date", "").strip()
@@ -462,13 +497,15 @@ print(json.dumps({{"file": str(p), "detected_company": company, "line_count": le
                             continue
                         if comp_filter and comp_filter not in c_part.lower():
                             continue
-                        results.append({
-                            "date": d_part,
-                            "company": c_part,
-                            "filename": p.name,
-                            "path": str(p),
-                            "size_bytes": p.stat().st_size,
-                        })
+                        results.append(
+                            {
+                                "date": d_part,
+                                "company": c_part,
+                                "filename": p.name,
+                                "path": str(p),
+                                "size_bytes": p.stat().st_size,
+                            }
+                        )
                 return _ok({"count": len(results), "transcripts": results})
 
             elif name == "doc_search_scanned_results":
@@ -567,12 +604,14 @@ print(json.dumps({{"page_count": len(pdf), "has_embedded_text": any(p["char_coun
                 mst = re.findall(r"\b\d{10}(?:-\d{3})?\b", txt)
                 dates = re.findall(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b", txt)
                 urls = re.findall(r"https?://[^\s,;\"')]+", txt)
-                return _ok({
-                    "companies": list(dict.fromkeys(c.strip() for c in companies)),
-                    "tax_codes_mst": list(dict.fromkeys(mst)),
-                    "dates": list(dict.fromkeys(dates)),
-                    "urls": list(dict.fromkeys(urls)),
-                })
+                return _ok(
+                    {
+                        "companies": list(dict.fromkeys(c.strip() for c in companies)),
+                        "tax_codes_mst": list(dict.fromkeys(mst)),
+                        "dates": list(dict.fromkeys(dates)),
+                        "urls": list(dict.fromkeys(urls)),
+                    }
+                )
 
             elif name == "doc_compare_documents":
                 txt_a = self._load_text(args["file_a"]).splitlines()
@@ -581,17 +620,18 @@ print(json.dumps({{"page_count": len(pdf), "has_embedded_text": any(p["char_coun
                 set_b = [ln.strip() for ln in txt_b if ln.strip()]
                 only_in_a = [ln for ln in set_a if ln not in set_b]
                 only_in_b = [ln for ln in set_b if ln not in set_a]
-                return _ok({
-                    "file_a_lines": len(set_a),
-                    "file_b_lines": len(set_b),
-                    "only_in_a": only_in_a,
-                    "only_in_b": only_in_b,
-                    "identical": len(only_in_a) == 0 and len(only_in_b) == 0,
-                })
+                return _ok(
+                    {
+                        "file_a_lines": len(set_a),
+                        "file_b_lines": len(set_b),
+                        "only_in_a": only_in_a,
+                        "only_in_b": only_in_b,
+                        "identical": len(only_in_a) == 0 and len(only_in_b) == 0,
+                    }
+                )
 
             elif name == "doc_verify_lab_test_limits":
                 txt = self._load_text(args["text_or_path"])
-                # QCVN 8-1:2011/BYT (Mycotoxins) & QCVN 8-2:2011/BYT (Heavy metals) reference limits
                 limits = {
                     "Aflatoxin B1": {"unit": "µg/kg", "max_limit": 5.0, "standard": "QCVN 8-1:2011/BYT"},
                     "Aflatoxin tổng số": {"unit": "µg/kg", "max_limit": 10.0, "standard": "QCVN 8-1:2011/BYT"},
@@ -611,34 +651,40 @@ print(json.dumps({{"page_count": len(pdf), "has_embedded_text": any(p["char_coun
                             num_match = re.search(r"(?:<|\b)(\d+[.,]\d+)", window)
                             measured = 0.0 if not_detected else (float(num_match.group(1).replace(",", ".")) if num_match else None)
                             status = "PASS" if (measured is not None and measured <= meta["max_limit"]) else "REVIEW"
-                            findings.append({
-                                "parameter": param,
-                                "context": window,
-                                "detected_value": "Not Detected (KPH)" if not_detected else measured,
-                                "qcvn_max_limit": meta["max_limit"],
-                                "unit": meta["unit"],
-                                "standard": meta["standard"],
-                                "compliance": status,
-                            })
+                            findings.append(
+                                {
+                                    "parameter": param,
+                                    "context": window,
+                                    "detected_value": "Not Detected (KPH)" if not_detected else measured,
+                                    "qcvn_max_limit": meta["max_limit"],
+                                    "unit": meta["unit"],
+                                    "standard": meta["standard"],
+                                    "compliance": status,
+                                }
+                            )
                             break
-                return _ok({
-                    "overall_status": "PASS" if findings and all(f["compliance"] == "PASS" for f in findings) else "REVIEW",
-                    "parameters_checked": len(findings),
-                    "results": findings,
-                })
+                return _ok(
+                    {
+                        "overall_status": "PASS" if findings and all(f["compliance"] == "PASS" for f in findings) else "REVIEW",
+                        "parameters_checked": len(findings),
+                        "results": findings,
+                    }
+                )
 
             elif name == "doc_archive_inventory":
                 pending = [str(p) for p in sorted(DEFAULT_WORK_DIR.rglob("*")) if p.is_file()] if DEFAULT_WORK_DIR.exists() else []
                 archived = [str(p) for p in sorted(DEFAULT_ORIGINAL_DIR.rglob("*")) if p.is_file()] if DEFAULT_ORIGINAL_DIR.exists() else []
                 scanned = [str(p) for p in sorted(DEFAULT_SCANNED_DIR.rglob("*")) if p.is_file()] if DEFAULT_SCANNED_DIR.exists() else []
-                return _ok({
-                    "work_files_pending_count": len(pending),
-                    "work_files_pending": pending,
-                    "original_files_archived_count": len(archived),
-                    "original_files_archived": archived,
-                    "scanned_results_count": len(scanned),
-                    "scanned_results": scanned,
-                })
+                return _ok(
+                    {
+                        "work_files_pending_count": len(pending),
+                        "work_files_pending": pending,
+                        "original_files_archived_count": len(archived),
+                        "original_files_archived": archived,
+                        "scanned_results_count": len(scanned),
+                        "scanned_results": scanned,
+                    }
+                )
 
             elif name == "doc_batch_rename_by_metadata":
                 target_dir = Path(args["directory"]).expanduser().resolve()
@@ -682,14 +728,16 @@ print(json.dumps({{"page_count": len(pdf), "has_embedded_text": any(p["char_coun
                 sha256 = hashlib.sha256(raw).hexdigest()
                 txt = self._load_text(str(p))
                 vn_chars = len(re.findall(r"[ăâđêôơưĂÂĐÊÔƠƯáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ]", txt))
-                return _ok({
-                    "file": str(p),
-                    "size_bytes": len(raw),
-                    "sha256": sha256,
-                    "line_count": len(txt.splitlines()),
-                    "vietnamese_diacritic_count": vn_chars,
-                    "detected_primary_language": "vi" if vn_chars > 10 else "en",
-                })
+                return _ok(
+                    {
+                        "file": str(p),
+                        "size_bytes": len(raw),
+                        "sha256": sha256,
+                        "line_count": len(txt.splitlines()),
+                        "vietnamese_diacritic_count": vn_chars,
+                        "detected_primary_language": "vi" if vn_chars > 10 else "en",
+                    }
+                )
 
             return _err(f"Unknown tool: {name}")
         except Exception as exc:

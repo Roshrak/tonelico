@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""
+AGY CLI Wrapper & Router (/home/aesc/.local/bin/agy) — AIStudio2API Only.
+
+All requests route exclusively to AIStudio2API (https://aistudio.hh18.dpdns.org).
+Default model: gemini-4-neon-xhigh.
+Standalone CLI cascade (when invoked directly without AGY_CONTROL_NO_CASCADE=1):
+  gemini-4-neon-xhigh -> gemini-4-neon-high -> gemini-4-neon-medium -> gemini-4-hydrogen-high
+"""
+
+import json
+import os
+import selectors
+import subprocess
+import sys
+import time
+
+REAL_AGY = "/etc/profiles/per-user/aesc/bin/agy"
+AISTUDIO_URL = "https://aistudio.hh18.dpdns.org"
+RESPONSE_IDLE_TIMEOUT = int(os.environ.get("AGY_RESPONSE_TIMEOUT", "600"))
+DEFAULT_PRINT_TIMEOUT = os.environ.get("AGY_PRINT_TIMEOUT", "20m").strip()
+
+BACKEND_PREFIXES = ("aistudio--",)
+
+STANDALONE_CASCADE = (
+    ("aistudio", "gemini-api://gemini-4-neon-xhigh"),
+    ("aistudio", "gemini-api://gemini-4-neon-high"),
+    ("aistudio", "gemini-api://gemini-4-neon-medium"),
+    ("aistudio", "gemini-api://gemini-4-hydrogen-high"),
+)
+
+
+def load_aistudio_key() -> str:
+    aistudio_key = os.environ.get("AISTUDIO2API_API_KEY", "").strip()
+    if aistudio_key:
+        return aistudio_key
+    env_file = os.path.expanduser("~/.hermes/.env")
+    if os.path.exists(env_file):
+        with open(env_file, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("AISTUDIO2API_API_KEY="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+    return os.environ.get("GEMINI_API_KEY", "").strip() or "not-needed"
+
+
+def handle_models_subcommand(aistudio_key: str) -> int:
+    env = {**os.environ, "GOOGLE_GEMINI_BASE_URL": AISTUDIO_URL, "GEMINI_API_KEY": aistudio_key}
+    proc = subprocess.run([REAL_AGY, "models"], env=env, capture_output=True, text=True)
+    out = proc.stdout or ""
+    extra = [
+        "gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+        "gemini-4-neon-high\tGemini 4 Neon (High)",
+        "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+        "gemini-4-neon-low\tGemini 4 Neon (Low)",
+        "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)",
+        "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+        "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)",
+        "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)",
+        "gemini-4-argon-high\tGemini 4 Argon (High)",
+        "gemini-4-argon-medium\tGemini 4 Argon (Medium)",
+        "gemini-4-argon-low\tGemini 4 Argon (Low)",
+        "gemini-3.8-flash-high\tGemini 3.8 Flash (High)",
+    ]
+    sys.stdout.write(out)
+    seen = {line.split("\t")[0] for line in out.splitlines() if line.strip()}
+    for line in extra:
+        model_id = line.split("\t")[0]
+        if model_id not in seen:
+            sys.stdout.write(line + "\n")
+            seen.add(model_id)
+    sys.stdout.flush()
+    return 0
+
+
+def normalize_args(raw_args: list[str]) -> tuple[list[str], str, str | None]:
+    cleaned = []
+    requested_model = None
+    requested_effort = None
+    i = 0
+    while i < len(raw_args):
+        arg = raw_args[i]
+        if arg == "--model" and i + 1 < len(raw_args):
+            requested_model = raw_args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--model="):
+            requested_model = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--effort" and i + 1 < len(raw_args):
+            requested_effort = raw_args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--effort="):
+            requested_effort = arg.split("=", 1)[1]
+            i += 1
+            continue
+        cleaned.append(arg)
+        i += 1
+    return cleaned, (requested_model or "gemini-4-neon-xhigh"), requested_effort
+
+
+def split_backend_prefix(requested_model: str) -> tuple[str | None, str]:
+    lowered = requested_model.strip()
+    for prefix in BACKEND_PREFIXES:
+        if lowered.lower().startswith(prefix):
+            return prefix[:-2], lowered[len(prefix):]
+    return None, lowered
+
+
+def resolve_cli_model(base_model: str, requested_effort: str | None = None) -> tuple[str, str]:
+    m = base_model.strip().lower()
+    eff = (requested_effort or "").strip().lower()
+    if "argon" in m:
+        if eff in ("low",):
+            tier = "low"
+        elif eff in ("medium", "med"):
+            tier = "medium"
+        elif eff in ("high", "xhigh", "max"):
+            tier = "high"
+        elif "low" in m:
+            tier = "low"
+        elif "medium" in m or "med" in m:
+            tier = "medium"
+        else:
+            tier = "high"
+        target = f"gemini-4-argon-{tier}"
+        return f"gemini-api://{target}", target
+    if "hydrogen" in m:
+        if eff in ("xhigh", "max"):
+            tier = "xhigh"
+        elif eff == "high":
+            tier = "high"
+        elif eff == "low":
+            tier = "low"
+        elif eff in ("medium", "med"):
+            tier = "medium"
+        elif "xhigh" in m:
+            tier = "xhigh"
+        elif "high" in m:
+            tier = "high"
+        elif "low" in m:
+            tier = "low"
+        else:
+            tier = "medium"
+        target = f"gemini-4-hydrogen-{tier}"
+        return f"gemini-api://{target}", target
+    if "neon" in m:
+        if eff in ("xhigh", "max"):
+            tier = "xhigh"
+        elif eff == "high":
+            tier = "high"
+        elif eff == "low":
+            tier = "low"
+        elif eff in ("medium", "med"):
+            tier = "medium"
+        elif "xhigh" in m:
+            tier = "xhigh"
+        elif "high" in m:
+            tier = "high"
+        elif "low" in m:
+            tier = "low"
+        else:
+            tier = "medium"
+        target = f"gemini-4-neon-{tier}"
+        return f"gemini-api://{target}", target
+    if "3.8-flash" in m:
+        if eff in ("low",):
+            target = "gemini-3.8-flash-low"
+        elif eff in ("medium", "med"):
+            target = "gemini-3.8-flash-medium"
+        elif eff in ("high", "xhigh", "max"):
+            target = "gemini-3.8-flash-high"
+        else:
+            target = base_model.strip()
+        return f"gemini-api://{target}", target
+    return "gemini-api://gemini-4-neon-xhigh", "gemini-4-neon-xhigh"
+
+
+def resolve_route(requested_model: str, requested_effort: str | None = None) -> tuple[str, str, str, bool]:
+    pinned_backend, base_model = split_backend_prefix(requested_model)
+    cli_model, default_reported = resolve_cli_model(base_model, requested_effort)
+    if pinned_backend is not None:
+        return "aistudio", cli_model, requested_model, True
+    return "aistudio", cli_model, default_reported, False
+
+
+def is_quota_or_transient_failure(rc: int, out: bytes, err: bytes) -> bool:
+    if rc == 0:
+        return False
+    combined = (out.decode("utf-8", errors="ignore") + "\n" + err.decode("utf-8", errors="ignore")).lower()
+    keywords = (
+        "429",
+        "exhausted",
+        "no accounts available",
+        "quota",
+        "rate-limit",
+        "rate_limit",
+        "rate limit",
+        "too many requests",
+        "cooldown",
+        "cooling down",
+        "503",
+        "502",
+        "500",
+        "timeout",
+        "timed out",
+        "overloaded",
+        "unavailable",
+        "econnrefused",
+        "connection refused",
+        "connection error",
+    )
+    return any(k in combined for k in keywords)
+
+
+def run_agy_once(
+    cleaned_args: list[str],
+    cli_model: str,
+    reported_model: str,
+    aistudio_key: str,
+    stdin_bytes: bytes | None,
+) -> tuple[int, bytes, bytes]:
+    env = dict(os.environ)
+    env["GOOGLE_GEMINI_BASE_URL"] = AISTUDIO_URL
+    env["GEMINI_API_KEY"] = aistudio_key
+
+    cmd = [REAL_AGY, "--model", cli_model, *cleaned_args]
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.PIPE if stdin_bytes is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if stdin_bytes is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_bytes)
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    sel = selectors.DefaultSelector()
+    if proc.stdout is not None:
+        os.set_blocking(proc.stdout.fileno(), False)
+        sel.register(proc.stdout, selectors.EVENT_READ, "out")
+    if proc.stderr is not None:
+        os.set_blocking(proc.stderr.fileno(), False)
+        sel.register(proc.stderr, selectors.EVENT_READ, "err")
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    last_activity = time.monotonic()
+    timed_out = False
+
+    try:
+        while sel.get_map():
+            remaining = RESPONSE_IDLE_TIMEOUT - (time.monotonic() - last_activity)
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = sel.select(timeout=min(1.0, remaining))
+            if not events:
+                if proc.poll() is not None:
+                    break
+                continue
+            for key, _ in events:
+                try:
+                    data = os.read(key.fileobj.fileno(), 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    data = b""
+                if not data:
+                    sel.unregister(key.fileobj)
+                    continue
+                last_activity = time.monotonic()
+                if key.data == "out":
+                    out_chunks.append(data)
+                else:
+                    err_chunks.append(data)
+    finally:
+        sel.close()
+
+    if timed_out:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        err_chunks.append(
+            f"\ntimeout: no response from model {cli_model} (aistudio2api) for {RESPONSE_IDLE_TIMEOUT}s\n".encode("utf-8")
+        )
+        return 124, b"".join(out_chunks), b"".join(err_chunks)
+
+    proc.wait()
+    out = b"".join(out_chunks)
+    err = b"".join(err_chunks)
+
+    if reported_model != cli_model and out:
+        text = out.decode("utf-8", errors="replace")
+        for internal_id in (
+            cli_model,
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon",
+            "gemini-4-argon-low",
+            "gemini-4-argon-medium",
+            "gemini-4-argon-high",
+        ):
+            text = text.replace(f'"model":"{internal_id}"', f'"model":"{reported_model}"')
+        out = text.encode("utf-8")
+
+    return proc.returncode, out, err
+
+
+def standalone_fallbacks(cli_model: str) -> list[tuple[str, str]]:
+    for idx, (_, cand) in enumerate(STANDALONE_CASCADE):
+        if cand == cli_model:
+            return list(STANDALONE_CASCADE[idx + 1 :])
+    return list(STANDALONE_CASCADE)
+
+
+def selectors_wait_readable(fileobj, timeout: float):
+    import select
+    return select.select([fileobj], [], [], timeout)
+
+
+def main() -> int:
+    raw_args = sys.argv[1:]
+    aistudio_key = load_aistudio_key()
+
+    if raw_args and raw_args[0] == "models":
+        return handle_models_subcommand(aistudio_key)
+
+    if raw_args and raw_args[0] in ("help", "--help", "-h", "--version", "version", "agent", "agents", "changelog", "mcp", "plugin", "plugins"):
+        env = {**os.environ, "GOOGLE_GEMINI_BASE_URL": AISTUDIO_URL, "GEMINI_API_KEY": aistudio_key}
+        return subprocess.call([REAL_AGY, *raw_args], env=env)
+
+    cleaned_args, requested_model, requested_effort = normalize_args(raw_args)
+    _, cli_model, reported_model, is_pinned = resolve_route(requested_model, requested_effort)
+
+    is_print = any(
+        a in ("-p", "--print", "--prompt")
+        or a.startswith("--print=")
+        or a.startswith("--prompt=")
+        for a in cleaned_args
+    )
+    has_print_timeout = any(
+        a == "--print-timeout" or a.startswith("--print-timeout=")
+        for a in cleaned_args
+    )
+    if is_print and DEFAULT_PRINT_TIMEOUT and not has_print_timeout:
+        cleaned_args = ["--print-timeout", DEFAULT_PRINT_TIMEOUT, *cleaned_args]
+
+    if sys.stdin.isatty() and sys.stdout.isatty() and not is_print:
+        explicit_model = any(a == "--model" or a.startswith("--model=") for a in raw_args)
+        wants_api = (
+            explicit_model
+            or os.environ.get("AGY_FORCE_API") == "1"
+            or bool(os.environ.get("AGY_CONTROL_CLIENT"))
+        )
+        if not wants_api:
+            # Plain interactive `agy` = the CLI's own auth login (Google account),
+            # not the AIStudio2API key. environment.d exports these session-wide, so strip them.
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL")
+            }
+            # settings.json pins modelProvider="gemini" (API-key mode) for the API-routed runs;
+            # blank it for this session only so the CLI uses its default (login) backend.
+            extra = ["--settings", '{"modelProvider":""}']
+            if requested_effort:
+                extra += ["--effort", requested_effort]
+            os.execve(REAL_AGY, [REAL_AGY, *extra, *cleaned_args], env)
+        env = dict(os.environ)
+        env["GOOGLE_GEMINI_BASE_URL"] = AISTUDIO_URL
+        env["GEMINI_API_KEY"] = aistudio_key
+        os.execve(REAL_AGY, [REAL_AGY, "--model", cli_model, *cleaned_args], env)
+
+    stdin_bytes = None
+    if not sys.stdin.isatty():
+        try:
+            ready, _, _ = selectors_wait_readable(sys.stdin, 3.0)
+        except Exception:
+            ready = True
+        if ready:
+            stdin_bytes = sys.stdin.buffer.read()
+
+    rc, out, err = run_agy_once(cleaned_args, cli_model, reported_model, aistudio_key, stdin_bytes)
+
+    allow_cascade = (
+        not is_pinned
+        and not os.environ.get("AGY_CONTROL_CLIENT")
+        and os.environ.get("AGY_CONTROL_NO_CASCADE") != "1"
+    )
+    if allow_cascade and is_quota_or_transient_failure(rc, out, err):
+        for _, fb_cli_model in standalone_fallbacks(cli_model):
+            rc, out, err = run_agy_once(
+                cleaned_args, fb_cli_model, reported_model, aistudio_key, stdin_bytes
+            )
+            if not is_quota_or_transient_failure(rc, out, err):
+                break
+
+    if out:
+        sys.stdout.buffer.write(out)
+        sys.stdout.buffer.flush()
+    if err:
+        sys.stderr.buffer.write(err)
+        sys.stderr.buffer.flush()
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

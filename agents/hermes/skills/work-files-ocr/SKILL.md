@@ -25,8 +25,8 @@ Run the dedicated scanning and sorting tool on demand:
 
 ## Workflow & Folders
 1. Input folder: `~/work files` (images, PDFs, DOCX, ODT).
-2. OCR engine: Local PaddleOCR/PaddleX (PP-OCRv6 + UVDoc).
-3. Text analysis: Detects company / customer / issuer / organization names.
+2. OCR engine: Dedicated Vietnamese OCR (`~/.local/lib/vn_ocr.py` / `~/.local/bin/vn-ocr` powered by Tesseract 5.5.3 `tessdata_best` `vie+eng` at 300 DPI + PDF Digital/OCR Fusion + Vietnamese Diacritic Normalizer, with PaddleX fallback).
+3. Text analysis: Detects Vietnamese & international company / customer / issuer / organization names.
 4. Original files archive: `~/original file/<YYYY-MM-DD>/`
    - Scanned original files are moved here sorted by date.
 5. Scanned results folder: `~/scanned result/<YYYY-MM-DD>/<Company Name>/`

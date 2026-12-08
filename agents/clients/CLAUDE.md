@@ -12,18 +12,16 @@ persisted jobs and workflows, so sharing a root can interfere with another live
 client. Each client is registered through `scripts/agy-control-mcp --client <name>`
 (see the repo README).
 
-## 0. Claude Default Model & Model Layout (since 2026-11-26)
+## 0. Claude Default Model & Model Layout (since 2026-12-01)
 - **Default Claude version (Tonelico & Telegram bridge)**: **Sonnet High** (`--model sonnet --effort high` / `claude-sonnet-5-5` with `effortLevel: "high"`).
-- **Morgan / Hermes (CLI, Telegram, Discord)**: **no workload split**. Always use `neon`; backups apply only when it runs out or fails. `hydrogen` is only that automatic backup or Roshrak's explicit request. Global reasoning effort is `high` with per-model overrides (600s silence limit so long xHigh thinking is not killed at 120s). Order:
-  1. Neon xHigh, AIStudio (static setting chosen once on 2026-11-26; never probed at runtime)
-  2. Neon xHigh, Antigravity
-  3. Hydrogen High, AIStudio
-  4. Hydrogen xHigh, Antigravity
-  5. 3.8 Flash High, AIStudio
-  6. 3.8 Flash High, Antigravity (last-resort lifeline)
-- **Hermes cron jobs**: keep jobs unpinned; cron-only fallback uses Hydrogen Medium (AIStudio, then Antigravity), then 3.8 Flash High (AIStudio, then Antigravity).
-- **Discord co-op**: Morgan defaults to `neon` everywhere.
-- Every other Neon or Hydrogen call through Antigravity Tools uses **xHigh**.
+- **Morgan / Hermes (CLI, Telegram, Discord)**: **no workload split**. Always use `neon` (Neon xHigh on Antigravity, Neon High on AIStudio); backups apply only when it runs out or fails. `hydrogen` is only that automatic backup or Roshrak's explicit request. Global reasoning effort is `high` with per-model overrides (`gemini-4-neon-xhigh: xhigh`, `gemini-4-neon-high: high`; 600s silence limit so long thinking is not killed at 120s). Order:
+  1. Neon xHigh, Antigravity (`agy-gateway`)
+  2. Neon High, AIStudio (`aistudio2api`)
+  3. Hydrogen xHigh, Antigravity (`agy-gateway`)
+  4. Hydrogen High, AIStudio
+- **Hermes cron jobs**: keep jobs unpinned; cron-only fallback uses Hydrogen Medium (Antigravity, then AIStudio).
+- **Discord co-op**: Morgan defaults to `neon` (Neon xHigh) everywhere.
+- All Antigravity Neon and Hydrogen calls use **xHigh** (except cron); AIStudio Neon and Hydrogen calls use **High**.
 - **`argon` (`gemini-4-argon-high`)**: strictly explicit-only when Roshrak asks for Argon — never select automatically.
 - CFUK work stays on Neon or Argon by choice (#rules rule 19); Hydrogen only as the automatic backup.
 - **AGY Control routing is per client**: see section 2.
@@ -72,7 +70,7 @@ conserve Anthropic Pro quota and keep Claude's context compact:
 
 ## 2. Installed Optimization Tools, MCPs & Plugins
 - **MCPs** (`ENABLE_TOOL_SEARCH=true` keeps schemas lazy):
-  - `agy-control`: Primary parallel analysis, validation, document, and patch worker engine; use it to its maximum capability. Routing is **per client**, same for every tier, **Antigravity Tools pool only** (never the `aistudio--` ids), with 600s silent-response timeouts so long xHigh thinking is not killed at 120s. From **Claude**: `gemini-4-neon-xhigh`, then `gemini-4-hydrogen-xhigh`. From **Hermes**: newest Claude Opus High (currently `claude-opus-5-5-high`), then `claude-opus-4-6-thinking`. Other clients (Codex, OpenCode, default): `claude-opus-5-5-high`, then `claude-opus-4-6-thinking`. If a client's allowed models are unavailable the task stops and Roshrak is told. Source of truth: `~/agy-control-mcp/src/modelPolicy.ts`; a session started before a routing change keeps the old routing until restarted.
+  - `agy-control`: Primary parallel analysis, validation, document, and patch worker engine; use it to its maximum capability. Routes exclusively through `aistudio2api` (`https://aistudio.hh18.dpdns.org`) using `gemini-4-neon-medium` -> `gemini-4-neon-high` -> `gemini-4-hydrogen-medium` -> `gemini-4-hydrogen-high` (300s idle timeout). Source of truth: `~/agy-control-mcp/src/modelPolicy.ts`; a session started before a routing change keeps the old routing until restarted.
   - `context7`: Live, version-accurate library/framework docs (`resolve-library-id` -> `query-docs`) — use instead of guessing APIs.
   - `serena`: Semantic symbol search & body edits (`find_symbol`, `find_referencing_symbols`) on large codebases.
   - `craft-anything`: Shipped-software, binary, APK, web, and cleanroom investigation (`core_session_show` -> `enable_toolset`).

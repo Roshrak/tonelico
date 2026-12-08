@@ -1,27 +1,13 @@
 #!/usr/bin/env python3
 """
-Smart AGY CLI Wrapper & Router (/home/aesc/.local/bin/agy).
+AGY CLI Wrapper & Router (/home/aesc/.local/bin/agy) — AIStudio2API Only.
 
-Supports both:
-1. Explicit backend-pinned model IDs used by agy-control-mcp (strict single-target
-   execution with zero hidden cross-backend failover so agy-control-mcp tracks
-   per-(pool, model) cooldowns cleanly):
-     1) aistudio--gemini-4-hydrogen-high      (:2048)
-     2) aistudio--gemini-4-neon-high          (:2048)
-     3) antigravity--gemini-4-hydrogen-high   (:8045)
-     4) antigravity--gemini-4-neon-high       (:8045)
-     5) aistudio--gemini-3.8-flash-high       (:2048)
-     6) antigravity--gemini-3.8-flash-high    (:8045)
-   Plus Claude Opus High on Antigravity Manager (:8045).
-
-2. Standalone CLI cascade (when invoked directly without a backend prefix and
-   without AGY_CONTROL_NO_CASCADE=1):
-     Hydrogen High (:2048) -> Neon High (:2048)
-     -> Hydrogen High (:8045) -> Neon High (:8045)
-     -> 3.8 Flash High (:2048) -> 3.8 Flash High (:8045)
+All requests route exclusively to AIStudio2API (https://aistudio.hh18.dpdns.org).
+Default model: gemini-4-neon-xhigh.
+Standalone CLI cascade (when invoked directly without AGY_CONTROL_NO_CASCADE=1):
+  gemini-4-neon-xhigh -> gemini-4-neon-high -> gemini-4-neon-medium -> gemini-4-hydrogen-high
 """
 
-import importlib.util
 import json
 import os
 import selectors
@@ -30,72 +16,53 @@ import sys
 import time
 
 REAL_AGY = "/etc/profiles/per-user/aesc/bin/agy"
-AGY_GATEWAY_URL = "https://agy.hh18.dpdns.org"
-AISTUDIO_URL = "http://127.0.0.1:2048"
+AISTUDIO_URL = "https://aistudio.hh18.dpdns.org"
 RESPONSE_IDLE_TIMEOUT = int(os.environ.get("AGY_RESPONSE_TIMEOUT", "600"))
+DEFAULT_PRINT_TIMEOUT = os.environ.get("AGY_PRINT_TIMEOUT", "20m").strip()
 
-BACKEND_PREFIXES = ("aistudio--", "antigravity--")
+BACKEND_PREFIXES = ("aistudio--",)
 
 STANDALONE_CASCADE = (
-    ("antigravity", "gemini-api://gemini-4-hydrogen-high"),
-    ("antigravity", "gemini-api://gemini-4-neon-high"),
-    ("antigravity", "gemini-3.8-flash-high"),
-    ("aistudio", "gemini-api://gemini-4-hydrogen-high"),
+    ("aistudio", "gemini-api://gemini-4-neon-xhigh"),
     ("aistudio", "gemini-api://gemini-4-neon-high"),
-    ("aistudio", "gemini-3.8-flash-high"),
+    ("aistudio", "gemini-api://gemini-4-neon-medium"),
+    ("aistudio", "gemini-api://gemini-4-hydrogen-high"),
 )
 
 
-def load_keys() -> tuple[str, str]:
-    aistudio_key = os.environ.get("AISTUDIO2API_API_KEY", "").strip() or "not-needed"
-    agm_key = (
-        os.environ.get("AGY_GATEWAY_API_KEY", "").strip()
-        or os.environ.get("GEMINI_API_KEY", "").strip()
-        or "not-needed"
-    )
+def load_aistudio_key() -> str:
+    aistudio_key = os.environ.get("AISTUDIO2API_API_KEY", "").strip()
+    if aistudio_key:
+        return aistudio_key
     env_file = os.path.expanduser("~/.hermes/.env")
     if os.path.exists(env_file):
         with open(env_file, encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()
-                if line.startswith("AISTUDIO2API_API_KEY=") and aistudio_key == "not-needed":
-                    aistudio_key = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("AGY_GATEWAY_API_KEY="):
-                    agm_key = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("AGY_ROTATOR_API_KEY=") and agm_key == "not-needed":
-                    agm_key = line.split("=", 1)[1].strip().strip('"').strip("'")
-    return aistudio_key, agm_key
+                if line.startswith("AISTUDIO2API_API_KEY="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+    return os.environ.get("GEMINI_API_KEY", "").strip() or "not-needed"
 
 
-def handle_models_subcommand(aistudio_key: str, agm_key: str) -> int:
-    out = ""
-    for base_url, key in (
-        (AGY_GATEWAY_URL, agm_key),
-        (AISTUDIO_URL, aistudio_key),
-    ):
-        env = {**os.environ, "GOOGLE_GEMINI_BASE_URL": base_url, "GEMINI_API_KEY": key}
-        proc = subprocess.run([REAL_AGY, "models"], env=env, capture_output=True, text=True)
-        if proc.stdout:
-            out = proc.stdout
-        if proc.returncode == 0:
-            break
+def handle_models_subcommand(aistudio_key: str) -> int:
+    env = {**os.environ, "GOOGLE_GEMINI_BASE_URL": AISTUDIO_URL, "GEMINI_API_KEY": aistudio_key}
+    proc = subprocess.run([REAL_AGY, "models"], env=env, capture_output=True, text=True)
+    out = proc.stdout or ""
     extra = [
-        "antigravity--gemini-4-hydrogen-high\tGemini 4 Hydrogen High (AGY Gateway)",
-        "antigravity--gemini-4-neon-high\tGemini 4 Neon High (AGY Gateway)",
-        "antigravity--gemini-3.8-flash-high\tGemini 3.8 Flash High (AGY Gateway)",
-        "antigravity--gemini-4-argon-high\tGemini 4 Argon High (AGY Gateway)",
-        "aistudio--gemini-4-hydrogen-high\tGemini 4 Hydrogen High (AIStudio2API :2048)",
-        "aistudio--gemini-4-neon-high\tGemini 4 Neon High (AIStudio2API :2048)",
-        "aistudio--gemini-3.8-flash-high\tGemini 3.8 Flash High (AIStudio2API :2048)",
-        "aistudio--gemini-4-argon-high\tGemini 4 Argon High (AIStudio2API :2048)",
-        "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
-        "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)",
+        "gemini-4-neon-medium\tGemini 4 Neon (Medium)",
         "gemini-4-neon-high\tGemini 4 Neon (High)",
         "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+        "gemini-4-neon-low\tGemini 4 Neon (Low)",
+        "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)",
+        "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+        "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)",
+        "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)",
         "gemini-4-argon-high\tGemini 4 Argon (High)",
+        "gemini-4-argon-medium\tGemini 4 Argon (Medium)",
+        "gemini-4-argon-low\tGemini 4 Argon (Low)",
         "gemini-3.8-flash-high\tGemini 3.8 Flash (High)",
-        "claude-opus-4-6-thinking\tClaude Opus 4.6 (Thinking)",
-        "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
     ]
     sys.stdout.write(out)
     seen = {line.split("\t")[0] for line in out.splitlines() if line.strip()}
@@ -124,16 +91,16 @@ def normalize_args(raw_args: list[str]) -> tuple[list[str], str, str | None]:
             i += 1
             continue
         if arg == "--effort" and i + 1 < len(raw_args):
-            requested_effort = "high"
+            requested_effort = raw_args[i + 1]
             i += 2
             continue
         if arg.startswith("--effort="):
-            requested_effort = "high"
+            requested_effort = arg.split("=", 1)[1]
             i += 1
             continue
         cleaned.append(arg)
         i += 1
-    return cleaned, (requested_model or "gemini-4-hydrogen-high"), requested_effort
+    return cleaned, (requested_model or "gemini-4-neon-xhigh"), requested_effort
 
 
 def split_backend_prefix(requested_model: str) -> tuple[str | None, str]:
@@ -144,46 +111,81 @@ def split_backend_prefix(requested_model: str) -> tuple[str | None, str]:
     return None, lowered
 
 
-def resolve_cli_model(base_model: str) -> tuple[str, str]:
+def resolve_cli_model(base_model: str, requested_effort: str | None = None) -> tuple[str, str]:
     m = base_model.strip().lower()
-    if "hydrogen" in m:
-        if "xhigh" in m:
-            target = "gemini-4-hydrogen-xhigh"
-        elif "medium" in m:
-            target = "gemini-4-hydrogen-medium"
+    eff = (requested_effort or "").strip().lower()
+    if "argon" in m:
+        if eff in ("low",):
+            tier = "low"
+        elif eff in ("medium", "med"):
+            tier = "medium"
+        elif eff in ("high", "xhigh", "max"):
+            tier = "high"
         elif "low" in m:
-            target = "gemini-4-hydrogen-low"
+            tier = "low"
+        elif "medium" in m or "med" in m:
+            tier = "medium"
         else:
-            target = "gemini-4-hydrogen-high"
+            tier = "high"
+        target = f"gemini-4-argon-{tier}"
+        return f"gemini-api://{target}", target
+    if "hydrogen" in m:
+        if eff in ("xhigh", "max"):
+            tier = "xhigh"
+        elif eff == "high":
+            tier = "high"
+        elif eff == "low":
+            tier = "low"
+        elif eff in ("medium", "med"):
+            tier = "medium"
+        elif "xhigh" in m:
+            tier = "xhigh"
+        elif "high" in m:
+            tier = "high"
+        elif "low" in m:
+            tier = "low"
+        else:
+            tier = "medium"
+        target = f"gemini-4-hydrogen-{tier}"
         return f"gemini-api://{target}", target
     if "neon" in m:
-        if "xhigh" in m:
-            target = "gemini-4-neon-xhigh"
-        elif "medium" in m:
-            target = "gemini-4-neon-medium"
+        if eff in ("xhigh", "max"):
+            tier = "xhigh"
+        elif eff == "high":
+            tier = "high"
+        elif eff == "low":
+            tier = "low"
+        elif eff in ("medium", "med"):
+            tier = "medium"
+        elif "xhigh" in m:
+            tier = "xhigh"
+        elif "high" in m:
+            tier = "high"
         elif "low" in m:
-            target = "gemini-4-neon-low"
+            tier = "low"
         else:
-            target = "gemini-4-neon-high"
+            tier = "medium"
+        target = f"gemini-4-neon-{tier}"
         return f"gemini-api://{target}", target
-    if "3.8-flash" in m or "3.7-flash" in m or "3.6-flash" in m or "flash" in m:
-        return "gemini-3.8-flash-high", "gemini-3.8-flash-high"
-    if "opus" in m or "claude" in m:
-        return f"gemini-api://{base_model.strip()}", base_model.strip()
-    if "3.1-pro" in m:
-        return "gemini-api://gemini-4-hydrogen-high", base_model
-    return "gemini-api://gemini-4-hydrogen-high", base_model
+    if "3.8-flash" in m:
+        if eff in ("low",):
+            target = "gemini-3.8-flash-low"
+        elif eff in ("medium", "med"):
+            target = "gemini-3.8-flash-medium"
+        elif eff in ("high", "xhigh", "max"):
+            target = "gemini-3.8-flash-high"
+        else:
+            target = base_model.strip()
+        return f"gemini-api://{target}", target
+    return "gemini-api://gemini-4-neon-xhigh", "gemini-4-neon-xhigh"
 
 
-def resolve_route(requested_model: str) -> tuple[str, str, str, bool]:
+def resolve_route(requested_model: str, requested_effort: str | None = None) -> tuple[str, str, str, bool]:
     pinned_backend, base_model = split_backend_prefix(requested_model)
-    cli_model, default_reported = resolve_cli_model(base_model)
+    cli_model, default_reported = resolve_cli_model(base_model, requested_effort)
     if pinned_backend is not None:
-        return pinned_backend, cli_model, requested_model, True
-    m = base_model.strip().lower()
-    if "opus" in m or "claude" in m or "3.1-pro" in m:
-        return "antigravity", cli_model, default_reported, True
-    return "antigravity", cli_model, default_reported, False
+        return "aistudio", cli_model, requested_model, True
+    return "aistudio", cli_model, default_reported, False
 
 
 def is_quota_or_transient_failure(rc: int, out: bytes, err: bytes) -> bool:
@@ -217,20 +219,14 @@ def is_quota_or_transient_failure(rc: int, out: bytes, err: bytes) -> bool:
 
 def run_agy_once(
     cleaned_args: list[str],
-    backend: str,
     cli_model: str,
     reported_model: str,
     aistudio_key: str,
-    agm_key: str,
     stdin_bytes: bytes | None,
 ) -> tuple[int, bytes, bytes]:
     env = dict(os.environ)
-    if backend == "aistudio":
-        env["GOOGLE_GEMINI_BASE_URL"] = AISTUDIO_URL
-        env["GEMINI_API_KEY"] = aistudio_key
-    else:
-        env["GOOGLE_GEMINI_BASE_URL"] = AGY_GATEWAY_URL
-        env["GEMINI_API_KEY"] = agm_key
+    env["GOOGLE_GEMINI_BASE_URL"] = AISTUDIO_URL
+    env["GEMINI_API_KEY"] = aistudio_key
 
     cmd = [REAL_AGY, "--model", cli_model, *cleaned_args]
     proc = subprocess.Popen(
@@ -304,7 +300,7 @@ def run_agy_once(
             except Exception:
                 pass
         err_chunks.append(
-            f"\ntimeout: no response from model {cli_model} ({backend}) for {RESPONSE_IDLE_TIMEOUT}s\n".encode("utf-8")
+            f"\ntimeout: no response from model {cli_model} (aistudio2api) for {RESPONSE_IDLE_TIMEOUT}s\n".encode("utf-8")
         )
         return 124, b"".join(out_chunks), b"".join(err_chunks)
 
@@ -316,15 +312,16 @@ def run_agy_once(
         text = out.decode("utf-8", errors="replace")
         for internal_id in (
             cli_model,
+            "gemini-4-hydrogen-medium",
             "gemini-4-hydrogen-high",
             "gemini-4-hydrogen-xhigh",
+            "gemini-4-neon-medium",
             "gemini-4-neon-high",
             "gemini-4-neon-xhigh",
             "gemini-4-neon",
-            "gemini-3.1-pro-preview",
             "gemini-4-argon-low",
+            "gemini-4-argon-medium",
             "gemini-4-argon-high",
-            "gemini-3.8-flash-high",
         ):
             text = text.replace(f'"model":"{internal_id}"', f'"model":"{reported_model}"')
         out = text.encode("utf-8")
@@ -332,18 +329,11 @@ def run_agy_once(
     return proc.returncode, out, err
 
 
-def standalone_fallbacks(backend: str, cli_model: str) -> list[tuple[str, str]]:
-    if backend == "antigravity" and "hydrogen" in cli_model:
-        return list(STANDALONE_CASCADE[1:])
-    if backend == "antigravity" and "neon" in cli_model:
-        return list(STANDALONE_CASCADE[2:])
-    if backend == "antigravity" and "flash" in cli_model:
-        return list(STANDALONE_CASCADE[3:])
-    if backend == "aistudio" and "hydrogen" in cli_model:
-        return list(STANDALONE_CASCADE[4:])
-    if backend == "aistudio" and "neon" in cli_model:
-        return [STANDALONE_CASCADE[5]]
-    return []
+def standalone_fallbacks(cli_model: str) -> list[tuple[str, str]]:
+    for idx, (_, cand) in enumerate(STANDALONE_CASCADE):
+        if cand == cli_model:
+            return list(STANDALONE_CASCADE[idx + 1 :])
+    return list(STANDALONE_CASCADE)
 
 
 def selectors_wait_readable(fileobj, timeout: float):
@@ -353,51 +343,59 @@ def selectors_wait_readable(fileobj, timeout: float):
 
 def main() -> int:
     raw_args = sys.argv[1:]
-    aistudio_key, agm_key = load_keys()
+    aistudio_key = load_aistudio_key()
 
     if raw_args and raw_args[0] == "models":
-        return handle_models_subcommand(aistudio_key, agm_key)
+        return handle_models_subcommand(aistudio_key)
 
     if raw_args and raw_args[0] in ("help", "--help", "-h", "--version", "version", "agent", "agents", "changelog", "mcp", "plugin", "plugins"):
-        env = {**os.environ, "GOOGLE_GEMINI_BASE_URL": AGY_GATEWAY_URL, "GEMINI_API_KEY": agm_key}
+        env = {**os.environ, "GOOGLE_GEMINI_BASE_URL": AISTUDIO_URL, "GEMINI_API_KEY": aistudio_key}
         return subprocess.call([REAL_AGY, *raw_args], env=env)
 
-    cleaned_args, requested_model, _ = normalize_args(raw_args)
-    backend, cli_model, reported_model, is_pinned = resolve_route(requested_model)
+    cleaned_args, requested_model, requested_effort = normalize_args(raw_args)
+    _, cli_model, reported_model, is_pinned = resolve_route(requested_model, requested_effort)
 
-    is_print = any(a in ("-p", "--print") or a.startswith("--print=") for a in cleaned_args)
+    is_print = any(
+        a in ("-p", "--print", "--prompt")
+        or a.startswith("--print=")
+        or a.startswith("--prompt=")
+        for a in cleaned_args
+    )
+    has_print_timeout = any(
+        a == "--print-timeout" or a.startswith("--print-timeout=")
+        for a in cleaned_args
+    )
+    if is_print and DEFAULT_PRINT_TIMEOUT and not has_print_timeout:
+        cleaned_args = ["--print-timeout", DEFAULT_PRINT_TIMEOUT, *cleaned_args]
+
     if sys.stdin.isatty() and sys.stdout.isatty() and not is_print:
-        yolo_args = [] if (os.environ.get("AGY_ASK") == "1" or "--dangerously-skip-permissions" in cleaned_args) \
-            else ["--dangerously-skip-permissions"]
+        explicit_model = any(a == "--model" or a.startswith("--model=") for a in raw_args)
+        wants_api = (
+            explicit_model
+            or os.environ.get("AGY_FORCE_API") == "1"
+            or bool(os.environ.get("AGY_CONTROL_CLIENT"))
+        )
+        if not wants_api:
+            # Plain interactive `agy` = the CLI's own auth login (Google account),
+            # not the AIStudio2API key. environment.d exports these session-wide, so strip them.
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL")
+            }
+            # settings.json pins modelProvider="gemini" (API-key mode) for the API-routed runs;
+            # blank it for this session only so the CLI uses its default (login) backend.
+            extra = ["--settings", '{"modelProvider":""}']
+            if requested_effort:
+                extra += ["--effort", requested_effort]
+            os.execve(REAL_AGY, [REAL_AGY, *extra, *cleaned_args], env)
         env = dict(os.environ)
-        if os.environ.get("AGY_DIRECT_OAUTH") != "1":
-            base, key = (AISTUDIO_URL, aistudio_key) if backend == "aistudio" else (AGY_GATEWAY_URL, agm_key)
-            env["GOOGLE_GEMINI_BASE_URL"], env["GEMINI_API_KEY"] = base, key
-            os.execve(REAL_AGY, [REAL_AGY, "--model", cli_model, *yolo_args, *cleaned_args], env)
-        login_home = os.path.expanduser("~/.agy-login-home")
-        os.makedirs(login_home, exist_ok=True)
-        # YOLO also means no "trust this folder?" question: trust the launch directory up front.
-        try:
-            cfg = os.path.join(login_home, ".gemini", "antigravity-cli", "settings.json")
-            os.makedirs(os.path.dirname(cfg), exist_ok=True)
-            data = json.load(open(cfg)) if os.path.exists(cfg) else {}
-            trusted = data.setdefault("trustedWorkspaces", [])
-            if os.getcwd() not in trusted:
-                trusted.append(os.getcwd())
-                data["allowNonWorkspaceAccess"] = True
-                json.dump(data, open(cfg, "w"), indent=2)
-        except Exception:
-            pass
-        env["HOME"] = login_home
-        env.pop("GEMINI_API_KEY", None)
-        env.pop("GOOGLE_GEMINI_BASE_URL", None)
-        model_args = ["--model", requested_model] if "--model" in raw_args or any(a.startswith("--model=") for a in raw_args) else []
-        os.execve(REAL_AGY, [REAL_AGY, *model_args, *yolo_args, *cleaned_args], env)
+        env["GOOGLE_GEMINI_BASE_URL"] = AISTUDIO_URL
+        env["GEMINI_API_KEY"] = aistudio_key
+        os.execve(REAL_AGY, [REAL_AGY, "--model", cli_model, *cleaned_args], env)
 
     stdin_bytes = None
     if not sys.stdin.isatty():
-        # An inherited stdin that is open but silent (callers that never close it) must not block
-        # forever: only read stdin when data or EOF shows up within 3 s.
         try:
             ready, _, _ = selectors_wait_readable(sys.stdin, 3.0)
         except Exception:
@@ -405,7 +403,7 @@ def main() -> int:
         if ready:
             stdin_bytes = sys.stdin.buffer.read()
 
-    rc, out, err = run_agy_once(cleaned_args, backend, cli_model, reported_model, aistudio_key, agm_key, stdin_bytes)
+    rc, out, err = run_agy_once(cleaned_args, cli_model, reported_model, aistudio_key, stdin_bytes)
 
     allow_cascade = (
         not is_pinned
@@ -413,9 +411,9 @@ def main() -> int:
         and os.environ.get("AGY_CONTROL_NO_CASCADE") != "1"
     )
     if allow_cascade and is_quota_or_transient_failure(rc, out, err):
-        for fb_backend, fb_cli_model in standalone_fallbacks(backend, cli_model):
+        for _, fb_cli_model in standalone_fallbacks(cli_model):
             rc, out, err = run_agy_once(
-                cleaned_args, fb_backend, fb_cli_model, reported_model, aistudio_key, agm_key, stdin_bytes
+                cleaned_args, fb_cli_model, reported_model, aistudio_key, stdin_bytes
             )
             if not is_quota_or_transient_failure(rc, out, err):
                 break

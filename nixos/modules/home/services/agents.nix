@@ -50,8 +50,8 @@
       systemd.user.services.mc-chat-responder = {
         Unit = {
           Description = "Minecraft Auto Chat Responder (Controlled strictly via Telegram / Hermes CLI)";
-          After = [ "network.target" "aistudio2api.service" ];
-          Wants = [ "aistudio2api.service" ];
+          After = [ "network-online.target" ];
+          Wants = [ "network-online.target" ];
         };
         Service = {
           Type = "simple";

@@ -5,7 +5,7 @@
 -- Hyprland so wlr-output-management never conflicts with these rules).
 -- Landscape layout (no overlap): HDMI-A-1 (1920x1080, transform = 0) on the
 -- left at 0,60; eDP-1 (1920x1200, transform = 0) on the right at 1920,0.
-hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "0x60", scale = 1, transform = 0 })
+hl.monitor({ output = "HDMI-A-1", mode = "1920x1080@60", position = "0x60", scale = 1, transform = 0 })
 hl.monitor({ output = "eDP-1", mode = "preferred", position = "1920x0", scale = 1, transform = 0 })
 hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
 
@@ -143,6 +143,7 @@ bind("SUPER + Z", "librewolf")
 bind("SUPER + Escape", "noctalia msg session lock")
 bind("SUPER + SHIFT + E", "noctalia msg panel-toggle session")
 bind("SUPER + V", "noctalia msg panel-toggle clipboard")
+bind("SUPER + P", "display-mode-menu")
 bind("ALT + Tab", "noctalia msg window-switcher")
 bind("ALT + Z", "fcitx5-remote -t")
 

@@ -85,7 +85,6 @@ in
       home.packages = [
         inputs.claude-code-nix.packages.${pkgs.stdenv.hostPlatform.system}.default
         inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.antigravity-cli
-        inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.opencode
         hermesPatched
       ];
       home.file.".local/bin/hermes" = {

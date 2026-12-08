@@ -8,7 +8,6 @@
         package = null; # NixOS supplies the account's shell.
         shellAliases = {
           agy = "agy --dangerously-skip-permissions";
-          opencode = "opencode --auto";
           # Claude Code never saves folder trust for $HOME; start it in ~/vivian instead.
           cv = "cd ~/vivian && claude";
           ls = "eza --icons";

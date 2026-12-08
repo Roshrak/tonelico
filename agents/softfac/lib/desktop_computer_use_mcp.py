@@ -148,7 +148,7 @@ class DesktopComputerUseMcpServer:
                     "type": "object",
                     "properties": {
                         "window_id": {"type": "string"},
-                        "app_id": {"type": "string", "description": "Application class/app_id (e.g. chromium, discord)"},
+                        "app_id": {"type": "string", "description": "Application class/app_id (e.g. librewolf, discord)"},
                     },
                 },
             },

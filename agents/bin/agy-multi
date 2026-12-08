@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Numbered Antigravity CLI instance (agyN / agy-loginN, N=2..9) with its OWN Google sign-in, fully
+# separate from `agy`, `agy-login` and AGY Control. Full-permission mode.
+#
+# Isolation: the CLI keeps its login in the Secret Service keyring on the session bus, which
+# is shared no matter what $HOME is. So this runs inside a private D-Bus session with its own
+# gnome-keyring daemon (keyring files under ~/.agy-login-home-N/.local/share/keyrings).
+REAL_HOME="$HOME"
+N="$(basename "$0" | grep -oE "[0-9]+$")"
+[ -n "$N" ] || { echo "run as agyN (e.g. agy3)" >&2; exit 2; }
+A2="$REAL_HOME/.agy-login-home-$N"
+
+if [ -z "$AGY2_INNER" ]; then
+  mkdir -p "$A2"; chmod 700 "$A2"
+  export AGY2_INNER=1 AGY2_REAL_HOME="$REAL_HOME"
+  exec dbus-run-session -- "$0" "$@"
+fi
+
+export HOME="$A2"
+export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config" \
+       XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache"
+mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+
+# keyring password (auto-unlock); generated once, 0600
+PASSF="$HOME/.keyring-pass"
+[ -f "$PASSF" ] || { install -m 600 /dev/null "$PASSF"; head -c 24 /dev/urandom | base64 > "$PASSF"; }
+
+# private control-socket dir so it never hands off to the main keyring daemon
+KR="$HOME/.keyring-run"; mkdir -p "$KR"; chmod 700 "$KR"
+XDG_RUNTIME_DIR="$KR" gnome-keyring-daemon --foreground --unlock --components=secrets \
+  < "$PASSF" > "$KR/log" 2>&1 &
+KP=$!
+trap 'kill "$KP" 2>/dev/null' EXIT
+for _ in $(seq 1 50); do
+  gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.NameHasOwner org.freedesktop.secrets 2>/dev/null | grep -q true && break
+  sleep 0.1
+done
+
+# open sign-in links in the normal browser environment, not this isolated HOME
+OPENER="$KR/open-url"
+cat > "$OPENER" <<OEOF
+#!/usr/bin/env bash
+exec env HOME="$REAL_HOME" XDG_DATA_HOME="$REAL_HOME/.local/share" XDG_CONFIG_HOME="$REAL_HOME/.config" \\
+  XDG_STATE_HOME="$REAL_HOME/.local/state" XDG_CACHE_HOME="$REAL_HOME/.cache" xdg-open "\$@"
+OEOF
+chmod +x "$OPENER"; export BROWSER="$OPENER"
+
+unset GEMINI_API_KEY GOOGLE_GEMINI_BASE_URL
+/etc/profiles/per-user/aesc/bin/agy --dangerously-skip-permissions "$@"
+exit $?

@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { loadConfig, type ControlConfig } from "./config.js";
 import { discoverModels, type ModelInfo } from "./modelCatalog.js";
-import { classifyImplementation, MODEL_ROUTING_POLICY_VERSION, routingDecision, selectModel, TIER_CANDIDATES, type ModelSelection } from "./modelPolicy.js";
+import { candidateChainForClient, classifyImplementation, MANUAL_ONLY_MODEL_IDS, MODEL_ROUTING_POLICY_VERSION, routingDecision, selectModel, tierCandidatesForClient, type ModelSelection } from "./modelPolicy.js";
 import { compileFollowUpPrompt, compileWorkerPrompt, PromptValidationError, redactForStorage, redactSecrets } from "./promptCompiler.js";
 import { applyPatch, applySnapshotPatch, assertGitWorkspaceSafe, assertNoTrackedChanges, assertNoUntrackedCollisions, assertNoUntrackedFiles, checkFileScope, createWorktree, currentHead, generatePatch, normalizeScopePaths, patchPaths, repositoryRoot, runTestCommand, worktreeFingerprint } from "./git.js";
 import { execCommand } from "./processUtils.js";
@@ -345,13 +345,14 @@ export class RunManager {
   private async selectTierModel(tier: ResolvedTier, startIndex = 0, fallbackReason?: ModelSelection["fallback_reason"]): Promise<ModelSelection> {
     if (this.modelResolver) {
       const model = await this.modelResolver(tier);
-      return { model, candidate_index: startIndex, fallback_used: startIndex > 0, fallback_reason: startIndex > 0 ? fallbackReason : undefined, candidate_chain: [...TIER_CANDIDATES[tier]] };
+      return { model, candidate_index: startIndex, fallback_used: startIndex > 0, fallback_reason: startIndex > 0 ? fallbackReason : undefined, candidate_chain: candidateChainForClient(this.config.client, tier) };
     }
     this.modelCatalog ||= await discoverModels(this.config.agyCommand, this.config.modelIds);
     if (!this.modelCatalog.length) throw new Error("AGY model discovery failed; no model will be guessed.");
-    const available = new Set(this.modelCatalog.map((model) => model.id).filter((model) => Date.now() >= (this.cooldowns.get(model) || 0)));
-    const selected = selectModel(tier, available, startIndex, fallbackReason);
-    if (!selected) throw new Error(`No policy-approved model is available for tier ${tier}`);
+    const catalogIds = this.modelCatalog.map((model) => model.id);
+    const available = new Set(catalogIds.filter((model) => Date.now() >= (this.cooldowns.get(model) || 0)));
+    const selected = selectModel(tier, available, startIndex, fallbackReason, this.config.client, catalogIds);
+    if (!selected) throw new Error(`No policy-approved model is available for client ${this.config.client} tier ${tier}`);
     return selected;
   }
 
@@ -365,6 +366,13 @@ export class RunManager {
     metadata.selected_model = model;
     metadata.fallback_used ||= selection.fallback_used;
     metadata.fallback_reason ||= selection.fallback_reason;
+    if (metadata.routing_decision) {
+      metadata.routing_decision = {
+        ...metadata.routing_decision,
+        client: this.config.client,
+        candidate_chain: selection.candidate_chain,
+      };
+    }
     metadata.prompt_audit = audit;
     metadata.state = "running";
     metadata.phase = `implement:${tier}`;
@@ -510,18 +518,20 @@ export class RunManager {
       let fallbackReason: ModelSelection["fallback_reason"] | undefined;
       let outcome: AgyOutcome | undefined;
       let beforeHash = "";
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      const runTier = audit?.tier || "fast";
+      for (let attempt = 0; ; attempt += 1) {
         beforeHash = await worktreeFingerprint(metadata.worktree_path);
         outcome = await this.runAgy(metadata, prompt, audit, conversationId, startIndex, fallbackReason, tokenBudget);
         if (outcome.state === "done") break;
         const detail = `${outcome.errorMessage || ""}\n${outcome.response || ""}`;
-        const canFallback = outcome.failureReason === "quota_exhausted" || /invalid model selection|not recognized as a known model|unknown model/i.test(detail);
-        if (!canFallback || attempt === 1) break;
-        const currentIndex = (metadata.routing_decision?.candidate_chain || []).indexOf(metadata.selected_model || "");
-        const runTier = audit?.tier || "fast";
-        if (currentIndex < 0 || currentIndex + 1 >= TIER_CANDIDATES[runTier].length) break;
+        const isTimeout = outcome.state === "timeout" || outcome.failureReason === "timeout";
+        const canFallback = outcome.failureReason === "quota_exhausted" || isTimeout || /invalid model selection|not recognized as a known model|unknown model/i.test(detail);
+        const candidateChain = metadata.routing_decision?.candidate_chain || candidateChainForClient(this.config.client, runTier, this.modelCatalog?.map((model) => model.id));
+        const currentIndex = candidateChain.indexOf(metadata.selected_model || "");
+        if (!canFallback || currentIndex < 0 || currentIndex + 1 >= candidateChain.length || attempt + 1 >= candidateChain.length) break;
+        if (isTimeout && metadata.selected_model) this.cooldowns.set(metadata.selected_model, Date.now() + 2 * 60 * 1000);
         startIndex = currentIndex + 1;
-        fallbackReason = outcome.failureReason === "quota_exhausted" ? "quota_fallback" : "model_selection_fallback";
+        fallbackReason = outcome.failureReason === "quota_exhausted" ? "quota_fallback" : isTimeout ? "timeout_fallback" : "model_selection_fallback";
       }
       if (!outcome) throw new Error("AGY produced no outcome");
       if (outcome.state !== "done") throw new Error(outcome.errorMessage || `AGY job state ${outcome.state}`);
@@ -649,7 +659,8 @@ export class RunManager {
     const budget = rawInput.token_budget ?? this.config.budgets[tier];
     const profile = requestedTier === "auto" ? classified.profile : tier === "fast" ? "workhorse" : tier === "reasoning" ? "deep_reasoning" : "high_risk_debug";
     const reasons = requestedTier === "auto" ? classified.reason_codes : ["explicit_tier_override"];
-    const metadata: RunMetadata = { run_id: runId, repo_root: repoRoot, workspace_mode: workspaceMode, worktree_path: worktreePath, artifact_path: artifactPath, title: redactForStorage(input.title) as string, requested_tier: requestedTier, delegation_mode: input.delegationMode, risk_level: classified.risk, routing_decision: routingDecision(profile, reasons, requestedTier, tier), model_attempts: [], state: "queued", phase: "compiled", allowed_paths: input.allowed_paths, forbidden_paths: input.forbidden_paths, success_criteria: redactForStorage(input.success_criteria) as string[], test_command: input.test_command, timeout_seconds: input.timeout, token_budget: budget, usage: {}, gates: [], base_commit: baseCommit, snapshot_baseline: snapshotBaseline, snapshot_fingerprint: snapshotFingerprint, actual_changed_paths: [], unsafe_shell_command: true, created_at: now, updated_at: now };
+    const catalogIds = this.modelCatalog?.map((model) => model.id);
+    const metadata: RunMetadata = { run_id: runId, repo_root: repoRoot, workspace_mode: workspaceMode, worktree_path: worktreePath, artifact_path: artifactPath, title: redactForStorage(input.title) as string, requested_tier: requestedTier, delegation_mode: input.delegationMode, risk_level: classified.risk, routing_decision: routingDecision(profile, reasons, requestedTier, tier, this.config.client, catalogIds), model_attempts: [], state: "queued", phase: "compiled", allowed_paths: input.allowed_paths, forbidden_paths: input.forbidden_paths, success_criteria: redactForStorage(input.success_criteria) as string[], test_command: input.test_command, timeout_seconds: input.timeout, token_budget: budget, usage: {}, gates: [], base_commit: baseCommit, snapshot_baseline: snapshotBaseline, snapshot_fingerprint: snapshotFingerprint, actual_changed_paths: [], unsafe_shell_command: true, created_at: now, updated_at: now };
     await this.persist(metadata);
     const job = this.runPipeline(metadata, compiled.prompt, compiled.audit);
     this.activeJobs.set(runId, job);
@@ -675,7 +686,7 @@ export class RunManager {
     if (rawInput.updated_success_criteria?.length) metadata.success_criteria = redactForStorage(rawInput.updated_success_criteria.map((item) => item.trim()).filter(Boolean)) as string[];
     const classified = this.classifyRisk({ title: metadata.title, objective: rawInput.requested_correction, target_state: rawInput.requested_correction, context: rawInput.failing_tests_or_logs, allowed_paths: metadata.allowed_paths });
     const tier = metadata.requested_tier === "auto" ? classified.tier : metadata.requested_tier as ResolvedTier;
-    metadata.routing_decision = routingDecision(metadata.requested_tier === "auto" ? classified.profile : tier === "fast" ? "workhorse" : tier === "reasoning" ? "deep_reasoning" : "high_risk_debug", metadata.requested_tier === "auto" ? classified.reason_codes : ["explicit_tier_override"], metadata.requested_tier, tier);
+    metadata.routing_decision = routingDecision(metadata.requested_tier === "auto" ? classified.profile : tier === "fast" ? "workhorse" : tier === "reasoning" ? "deep_reasoning" : "high_risk_debug", metadata.requested_tier === "auto" ? classified.reason_codes : ["explicit_tier_override"], metadata.requested_tier, tier, this.config.client, this.modelCatalog?.map((model) => model.id));
     const compiled = compileFollowUpPrompt({ ...rawInput, unchanged_allowed_paths: metadata.allowed_paths, current_success_criteria: metadata.success_criteria }, { tier, contextBudgetTokens: this.config.contextBudgets[tier] });
     await this.persist(metadata);
     const job = this.runPipeline(metadata, compiled.prompt, compiled.audit, metadata.conversation_id);
@@ -863,7 +874,8 @@ export class RunManager {
         this.modelCatalog = models;
       } catch (error) { version = error instanceof Error ? error.message : String(error); }
     }
-    return { live: this.config.live, agy_version: version, models, model_policy: { version: MODEL_ROUTING_POLICY_VERSION, tiers: TIER_CANDIDATES, manual_only_models: ["claude-sonnet-4-6", "gpt-oss-120b-medium"] }, active_runs: [...this.activeJobs.keys()], cooldowns: Object.fromEntries([...this.cooldowns].map(([model, until]) => [model, new Date(until).toISOString()])), concurrency: { ...this.config.concurrency, global: this.config.globalConcurrency }, budgets: this.config.budgets, unsafe_shell_command: true };
+    const catalogIds = models.map((model) => model.id);
+    return { live: this.config.live, client: this.config.client, agy_version: version, models, model_policy: { version: MODEL_ROUTING_POLICY_VERSION, client: this.config.client, tiers: tierCandidatesForClient(this.config.client, catalogIds.length ? catalogIds : undefined), manual_only_models: [...MANUAL_ONLY_MODEL_IDS] }, active_runs: [...this.activeJobs.keys()], cooldowns: Object.fromEntries([...this.cooldowns].map(([model, until]) => [model, new Date(until).toISOString()])), concurrency: { ...this.config.concurrency, global: this.config.globalConcurrency }, budgets: this.config.budgets, unsafe_shell_command: true };
   }
 
   async listModels(): Promise<ModelInfo[]> {

@@ -270,13 +270,31 @@ test("a non-Git worker mutation cannot reach the original project", { timeout: 2
   await control.cleanup(delegated.run_id);
 });
 
-test("quota exhaustion retries once with the controlled fast-tier fallback", { timeout: 20_000 }, async () => {
+test("quota exhaustion retries Opus 5.5 -> Opus 4.6 and then stops without ever using a Gemini model", { timeout: 20_000 }, async () => {
   const repo = await createRepo("agy-quota-fallback");
   const root = path.join(repo, "..", `${path.basename(repo)}-control`);
   const runner = new FakeRunner();
   runner.quotaOnce = true;
   const control = new RunManager({
-    config: loadConfig({ root, live: true, modelIds: ["gemini-3.8-flash-high", "claude-opus-4-6-thinking"], concurrency: { fast: 1, reasoning: 1, expert: 1 }, globalConcurrency: 1 }),
+    config: loadConfig({
+      client: "codex",
+      root,
+      live: true,
+      modelIds: [
+        "aistudio--gemini-4-hydrogen-high",
+        "aistudio--gemini-4-neon-high",
+        "antigravity--gemini-4-hydrogen-high",
+        "antigravity--gemini-4-neon-high",
+        "aistudio--gemini-3.8-flash-high",
+        "antigravity--gemini-3.8-flash-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-hydrogen-xhigh",
+        "claude-opus-5-5-high",
+        "claude-opus-4-6-thinking",
+      ],
+      concurrency: { fast: 1, reasoning: 1, expert: 1 },
+      globalConcurrency: 1,
+    }),
     runner,
   });
   const delegated = await control.delegate({
@@ -288,9 +306,151 @@ test("quota exhaustion retries once with the controlled fast-tier fallback", { t
   assert.equal(metadata.selected_model, "claude-opus-4-6-thinking");
   assert.equal(metadata.fallback_used, true);
   assert.equal(metadata.fallback_reason, "quota_fallback");
-  assert.deepEqual(metadata.model_attempts?.map((attempt) => attempt.model), ["gemini-3.8-flash-high", "claude-opus-4-6-thinking"]);
+  assert.deepEqual(metadata.model_attempts?.map((attempt) => attempt.model), ["claude-opus-5-5-high", "claude-opus-4-6-thinking"]);
   assert.deepEqual(metadata.model_attempts?.map((attempt) => attempt.trigger), ["primary", "quota_fallback"]);
   await control.cleanup(delegated.run_id).catch(() => undefined);
+
+  const chainRepo = await createRepo("agy-quota-full-cascade");
+  const chainRoot = path.join(chainRepo, "..", `${path.basename(chainRepo)}-control`);
+  const multiRunner = new class implements AgyRunnerLike {
+    readonly jobs: RunnerJob[] = [];
+    registerProcess(): void {}
+    async kill(): Promise<void> {}
+    async run(job: RunnerJob): Promise<AgyOutcome> {
+      this.jobs.push(job);
+      if (this.jobs.length <= 99) {
+        return { state: "failed", failureReason: "quota_exhausted", errorMessage: "quota exhausted", exitCode: 1, usage: { total_tokens: 1 } };
+      }
+      return {
+        state: "done", exitCode: 0, conversationId: "fake-cascade", numTurns: 1,
+        usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+        structuredOutput: {
+          patch: "diff --git a/src/example.ts b/src/example.ts\nnew file mode 100644\nindex 0000000..7898192\n--- /dev/null\n+++ b/src/example.ts\n@@ -0,0 +1 @@\n+export function answer(): number { return 42; }\n",
+          summary: "Added helper on 5th candidate", confidence: 0.95, changed_files: ["src/example.ts"],
+          recommended_action: "ready_for_review",
+        },
+      };
+    }
+  }();
+  const cascadeControl = new RunManager({
+    config: loadConfig({
+      client: "codex",
+      root: chainRoot,
+      live: true,
+      modelIds: [
+        "aistudio--gemini-4-hydrogen-high",
+        "aistudio--gemini-4-neon-high",
+        "antigravity--gemini-4-hydrogen-high",
+        "antigravity--gemini-4-neon-high",
+        "aistudio--gemini-3.8-flash-high",
+        "antigravity--gemini-3.8-flash-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-hydrogen-xhigh",
+        "claude-opus-5-5-high",
+        "claude-opus-4-6-thinking",
+      ],
+      concurrency: { fast: 1, reasoning: 1, expert: 1 },
+      globalConcurrency: 1,
+    }),
+    runner: multiRunner,
+  });
+  const cascaded = await cascadeControl.delegate({
+    repo_root: chainRepo, title: "Add helper cascade", objective: "Create src/example.ts returning 42.", current_state: "No helper exists.", target_state: "answer() returns 42.",
+    allowed_paths: ["src/example.ts"], success_criteria: ["answer() returns 42."], test_command: "node -e \"process.exit(0)\"", tier: "fast",
+  });
+  const cascadedMeta = await cascadeControl.wait(cascaded.run_id, 15);
+  assert.deepEqual(cascadedMeta.model_attempts?.map((attempt) => attempt.model), ["claude-opus-5-5-high", "claude-opus-4-6-thinking"]);
+  assert.ok(!multiRunner.jobs.some((job) => /gemini|aistudio--/i.test(job.args.join(" "))));
+  assert.equal(cascadedMeta.state, "failed");
+  assert.match(cascadedMeta.error ?? "", /quota/);
+  await cascadeControl.cleanup(cascaded.run_id).catch(() => undefined);
+});
+
+test("RunManager applies per-client routing and fallbacks for claude and hermes, stopping when allowed models are unavailable", { timeout: 25_000 }, async () => {
+  const sharedCatalog = [
+    "aistudio--gemini-4-neon-high",
+    "aistudio--gemini-4-hydrogen-high",
+    "aistudio--claude-opus-9-0-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-hydrogen-xhigh",
+    "claude-opus-5-5-high",
+    "claude-opus-6-0-high",
+    "claude-opus-4-6-thinking",
+    "claude-sonnet-4-6",
+  ];
+
+  // 1) claude client: gemini-4-neon-xhigh -> quota fallback -> gemini-4-hydrogen-xhigh
+  const claudeRepo = await createRepo("agy-client-claude");
+  const claudeRoot = path.join(claudeRepo, "..", `${path.basename(claudeRepo)}-control`);
+  const claudeRunner = new FakeRunner();
+  claudeRunner.quotaOnce = true;
+  const claudeManager = new RunManager({
+    config: loadConfig({ client: "claude", root: claudeRoot, live: true, modelIds: sharedCatalog, concurrency: { fast: 1, reasoning: 1, expert: 1 }, globalConcurrency: 1 }),
+    runner: claudeRunner,
+  });
+  const claudeStatus = await claudeManager.status() as any;
+  assert.equal(claudeStatus.model_policy.version, "model-routing-v11");
+  assert.equal(claudeStatus.model_policy.client, "claude");
+  assert.deepEqual(claudeStatus.model_policy.tiers.expert, ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"]);
+  const claudeRun = await claudeManager.delegate({
+    repo_root: claudeRepo, title: "Claude task", objective: "Create src/example.ts returning 42.", current_state: "No helper exists.", target_state: "answer() returns 42.",
+    allowed_paths: ["src/example.ts"], success_criteria: ["answer() returns 42."], test_command: "node -e \"process.exit(0)\"", tier: "expert",
+  });
+  const claudeMeta = await claudeManager.wait(claudeRun.run_id, 15);
+  assert.equal(claudeMeta.state, "ready_for_review");
+  assert.equal(claudeMeta.selected_model, "gemini-4-hydrogen-xhigh");
+  assert.equal(claudeMeta.fallback_used, true);
+  assert.equal(claudeMeta.fallback_reason, "quota_fallback");
+  assert.deepEqual(claudeMeta.routing_decision?.candidate_chain, ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"]);
+  assert.deepEqual(claudeMeta.model_attempts?.map((attempt) => attempt.model), ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"]);
+  await claudeManager.cleanup(claudeRun.run_id).catch(() => undefined);
+
+  // 2) hermes client: live highest Opus High (claude-opus-6-0-high) -> quota fallback -> claude-opus-4-6-thinking (no Sonnet)
+  const hermesRepo = await createRepo("agy-client-hermes");
+  const hermesRoot = path.join(hermesRepo, "..", `${path.basename(hermesRepo)}-control`);
+  const hermesRunner = new FakeRunner();
+  hermesRunner.quotaOnce = true;
+  const hermesManager = new RunManager({
+    config: loadConfig({ client: "hermes", root: hermesRoot, live: true, modelIds: sharedCatalog, concurrency: { fast: 1, reasoning: 1, expert: 1 }, globalConcurrency: 1 }),
+    runner: hermesRunner,
+  });
+  const hermesRun = await hermesManager.delegate({
+    repo_root: hermesRepo, title: "Hermes task", objective: "Create src/example.ts returning 42.", current_state: "No helper exists.", target_state: "answer() returns 42.",
+    allowed_paths: ["src/example.ts"], success_criteria: ["answer() returns 42."], test_command: "node -e \"process.exit(0)\"", tier: "fast",
+  });
+  const hermesMeta = await hermesManager.wait(hermesRun.run_id, 15);
+  assert.equal(hermesMeta.state, "ready_for_review");
+  assert.equal(hermesMeta.selected_model, "claude-opus-4-6-thinking");
+  assert.equal(hermesMeta.fallback_used, true);
+  assert.equal(hermesMeta.fallback_reason, "quota_fallback");
+  assert.deepEqual(hermesMeta.routing_decision?.candidate_chain, ["claude-opus-6-0-high", "claude-opus-4-6-thinking"]);
+  assert.deepEqual(hermesMeta.model_attempts?.map((attempt) => attempt.model), ["claude-opus-6-0-high", "claude-opus-4-6-thinking"]);
+  await hermesManager.cleanup(hermesRun.run_id).catch(() => undefined);
+
+  // 3) Unavailable allowed models stop immediately without invoking disallowed or aistudio-- models
+  const blockedRepo = await createRepo("agy-client-unavailable");
+  const blockedRoot = path.join(blockedRepo, "..", `${path.basename(blockedRepo)}-control`);
+  const blockedRunner = new FakeRunner();
+  const blockedManager = new RunManager({
+    config: loadConfig({
+      client: "claude",
+      root: blockedRoot,
+      live: true,
+      modelIds: ["aistudio--gemini-4-neon-high", "claude-opus-5-5-high", "claude-opus-4-6-thinking"],
+      concurrency: { fast: 1, reasoning: 1, expert: 1 },
+      globalConcurrency: 1,
+    }),
+    runner: blockedRunner,
+  });
+  const blockedRun = await blockedManager.delegate({
+    repo_root: blockedRepo, title: "No allowed model", objective: "Create src/example.ts returning 42.", current_state: "No helper exists.", target_state: "answer() returns 42.",
+    allowed_paths: ["src/example.ts"], success_criteria: ["answer() returns 42."], test_command: "node -e \"process.exit(0)\"", tier: "fast",
+  });
+  const blockedMeta = await blockedManager.wait(blockedRun.run_id, 15);
+  assert.equal(blockedMeta.state, "failed");
+  assert.match(blockedMeta.error || "", /No policy-approved model is available for client claude/);
+  assert.equal(blockedRunner.jobs.length, 0);
+  await blockedManager.cleanup(blockedRun.run_id).catch(() => undefined);
 });
 
 test("outside-scope edits are blocked before apply", { timeout: 20_000 }, async () => {

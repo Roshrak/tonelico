@@ -1,4 +1,4 @@
-config_version = 16
+config_version = 20
 
 [bar.default]
 background_opacity = 0.34999999217689037
@@ -14,6 +14,9 @@ panel_overlap = 0
 radius = 0
 start = [ "launcher", "workspaces" ]
 thickness = 30
+
+[battery]
+warning_threshold = 20
 
 [desktop_widgets]
 enabled = false
@@ -48,7 +51,7 @@ widget_order = [ "lockscreen-login-box@HEADLESS-1", "lockscreen-login-box@HDMI-A
     box_height = 196.0
     box_width = 810.0
     cx = 960.0
-    cy = 898.0
+    cy = 898.00006103515625
     output = "HDMI-A-1"
     placement_height = 1080.0
     placement_width = 1920.0
@@ -67,6 +70,8 @@ widget_order = [ "lockscreen-login-box@HEADLESS-1", "lockscreen-login-box@HDMI-A
         show_keyboard_layout = true
         show_login_button = true
         show_media = true
+        show_media_controls = true
+        show_password_reveal = true
         show_session_buttons = true
         show_unlock_hint = true
         show_weather = true
@@ -94,6 +99,8 @@ widget_order = [ "lockscreen-login-box@HEADLESS-1", "lockscreen-login-box@HDMI-A
         show_keyboard_layout = true
         show_login_button = true
         show_media = true
+        show_media_controls = true
+        show_password_reveal = true
         show_session_buttons = true
         show_unlock_hint = true
         show_weather = true
@@ -121,9 +128,14 @@ widget_order = [ "lockscreen-login-box@HEADLESS-1", "lockscreen-login-box@HDMI-A
         show_keyboard_layout = true
         show_login_button = true
         show_media = true
+        show_media_controls = true
+        show_password_reveal = true
         show_session_buttons = true
         show_unlock_hint = true
         show_weather = true
+
+[plugins]
+enabled = [ "local/peripheral-battery" ]
 
 [shell]
 button_borders = false
@@ -138,18 +150,17 @@ password_style = "random"
     app_grid = true
 
     [shell.panel]
-    control_center_placement = "floating"
     control_center_position = "top_center"
     floating_offset = 0
     transparency_mode = "glass"
 
 [theme]
 builtin = "Gruvbox"
-community_palette = "Oxocarbon"
+community_palette = "Sway Classic"
 custom_palette = "konachan-com-362509-bikini-bow-braids-breasts-bunny-fang-flowers-gray-eyes-headdress-long-hair-navel-red-hair-ribbons-rose-signed-swimsuit-thighhighs-wristwear-vib"
 mode = "dark"
-source = "wallpaper"
-wallpaper_scheme = "m3-fruit-salad"
+source = "community"
+wallpaper_scheme = "m3-content"
 
     [theme.templates]
     builtin_ids = [ "btop", "cava" ]
@@ -169,12 +180,6 @@ directory = "/home/aesc/Pictures/Wallpapers"
 
     [wallpaper.monitors.eDP-1]
     path = "/home/aesc/Pictures/Wallpapers/wallhaven-5ykdq8.png"
-
-    [[wallpaper.favorite]]
-    palette_source = "wallpaper"
-    path = "/home/aesc/Pictures/Wallpapers/wallpaperflare.com_wallpaper.jpg"
-    theme_mode = "dark"
-    wallpaper_scheme = "vibrant"
 
     [[wallpaper.favorite]]
     palette_source = "wallpaper"

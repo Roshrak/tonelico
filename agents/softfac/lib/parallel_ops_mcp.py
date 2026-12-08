@@ -222,28 +222,24 @@ class ParallelOpsMcpServer:
             if name == "parallel_argon_pool_status":
                 hermes_env = Path("/home/aesc/.hermes/.env")
                 aistudio_key = ""
-                agm_key = ""
                 if hermes_env.exists():
                     for line in hermes_env.read_text(encoding="utf-8", errors="ignore").splitlines():
                         line = line.strip()
                         if line.startswith("AISTUDIO2API_API_KEY="):
                             aistudio_key = line.split("=", 1)[1].strip().strip('"').strip("'")
-                        elif line.startswith("AGY_ROTATOR_API_KEY="):
-                            agm_key = line.split("=", 1)[1].strip().strip('"').strip("'")
 
                 tiers = [
-                    ("1_primary_aistudio_hydrogen_high", "http://127.0.0.1:2048/v1/models", aistudio_key, "gemini-4-hydrogen-high"),
-                    ("2_fallback_antigravity_hydrogen_high", "http://127.0.0.1:8045/v1/models", agm_key, "gemini-4-hydrogen-high"),
-                    ("3_fallback_aistudio_neon_high", "http://127.0.0.1:2048/v1/models", aistudio_key, "gemini-4-neon-high"),
-                    ("4_fallback_antigravity_neon_high", "http://127.0.0.1:8045/v1/models", agm_key, "gemini-4-neon-high"),
-                    ("5_fallback_aistudio_flash38_high", "http://127.0.0.1:2048/v1/models", aistudio_key, "gemini-3.8-flash-high"),
-                    ("6_fallback_antigravity_flash38_high", "http://127.0.0.1:8045/v1/models", agm_key, "gemini-3.8-flash-high"),
+                    ("1_aistudio_neon_medium", "https://aistudio.hh18.dpdns.org/v1/models", aistudio_key, "gemini-4-neon-medium"),
+                    ("2_aistudio_neon_high", "https://aistudio.hh18.dpdns.org/v1/models", aistudio_key, "gemini-4-neon-high"),
+                    ("3_aistudio_hydrogen_medium", "https://aistudio.hh18.dpdns.org/v1/models", aistudio_key, "gemini-4-hydrogen-medium"),
+                    ("4_aistudio_hydrogen_high", "https://aistudio.hh18.dpdns.org/v1/models", aistudio_key, "gemini-4-hydrogen-high"),
+                    ("5_aistudio_3_8_flash_high", "https://aistudio.hh18.dpdns.org/v1/models", aistudio_key, "gemini-3.8-flash-high"),
                 ]
                 tier_status = []
                 for label, url, key, target_model in tiers:
                     try:
-                        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
-                        with urllib.request.urlopen(req, timeout=4) as r:
+                        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}", "User-Agent": "curl/8.0"})
+                        with urllib.request.urlopen(req, timeout=8) as r:
                             models = [m.get("id", "") for m in json.loads(r.read().decode()).get("data", []) if isinstance(m, dict)]
                         available = target_model in models or any(target_model.replace("-high", "") in m for m in models)
                         tier_status.append({"tier": label, "model": target_model, "available": available, "status": "ready" if available else "missing"})
@@ -251,7 +247,7 @@ class ParallelOpsMcpServer:
                         tier_status.append({"tier": label, "model": target_model, "available": False, "status": f"error: {exc}"})
 
                 return _ok({
-                    "default_primary": "aistudio2api/gemini-4-hydrogen-high",
+                    "default_primary": "aistudio2api/gemini-4-neon-medium",
                     "primary_retry_policy": {"retries": 1, "wait_seconds_per_retry": 120},
                     "cascade_order": tier_status,
                 })

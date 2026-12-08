@@ -1,14 +1,14 @@
 ---
 name: test-driven-development
 description: "TDD: enforce RED-GREEN-REFACTOR, tests before code."
-version: 1.1.0
-author: Hermes Agent (adapted from obra/superpowers)
+version: 1.2.0
+author: "Hermes Agent (adapted from obra/superpowers + Matt Pocock mattpocock/skills tdd)"
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
   hermes:
-    tags: [testing, tdd, development, quality, red-green-refactor]
-    related_skills: [systematic-debugging, subagent-driven-development]
+    tags: [testing, tdd, development, quality, red-green-refactor, seams, deep-modules]
+    related_skills: [systematic-debugging, subagent-driven-development, codebase-design]
 ---
 
 # Test-Driven Development (TDD)
@@ -193,6 +193,16 @@ RIGHT:
 ```
 
 A tracer bullet is one end-to-end behavior slice. It proves the path works, teaches you about the interface, and keeps each next test grounded in what you just learned.
+
+## Seams: Where Tests Go (Pre-Agreed Seams)
+
+A **seam** is the public interface boundary where you observe behavior without reaching inside. Tests live at seams, never against internal collaborators or private methods.
+
+1. **Read `GLOSSARY.md` and `docs/adr/` first** (if present) so test names and assertions use canonical domain vocabulary.
+2. **Test only at pre-agreed seams:** Before writing tests, identify the public interface seam(s) under test and state in one line what each seam catches and what it misses. Confirm with the user if the seam is non-obvious.
+3. **Consult `codebase-design` when the interface is shallow:** If testing requires mocking internal collaborators or reaching past the interface into the database/private state, the module is too shallow. Deepen the module interface first.
+4. **Never write tautological tests:** An assertion that recomputes the expected value using the same formula as the implementation (`expect(total).toBe(items.reduce(...))`) passes by construction. Expected values must come from an independent literal or worked example.
+5. **Mock only at system boundaries:** External third-party APIs, time/randomness, or unowned network boundaries. Never mock your own internal modules. See `references/tests.md` and `references/mocking.md`.
 
 ## Why Order Matters
 

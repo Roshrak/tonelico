@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""rotate-monitor-hotkey: Super+Shift+V rotates the second monitor by 90 degrees, on any desktop.
+
+It reads the keyboards directly from /dev/input (you must be in the `input` group), below the
+compositor, so the same chord works on sway, Hyprland, niri, mango, KDE, GNOME, X11... without editing
+any compositor config. It only looks for ONE chord; nothing else is stored, logged or sent anywhere.
+
+The key press still reaches the focused window as well (it is not grabbed), so the chord is chosen to be
+unbound in your compositor configs.
+
+Change the letter with ROTATE_HOTKEY_KEY=<letter> (e.g. in the service file).
+Super+Shift+O was dropped: KDE's KWin "minimize all other windows" script claims it by default.
+
+Test mode (no real keyboards): ROTATE_HOTKEY_DEVICES=/path/to/fifo[,more]  ROTATE_HOTKEY_CMD="echo hi"
+"""
+from __future__ import annotations
+
+import os
+import re
+import select
+import shlex
+import struct
+import subprocess
+import sys
+import time
+
+KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY_LEFTALT = 29, 42, 54, 56
+KEY_RIGHTCTRL, KEY_RIGHTALT, KEY_LEFTMETA, KEY_RIGHTMETA = 97, 100, 125, 126
+LETTERS = {c: k for c, k in zip("QWERTYUIOP", range(16, 26))}
+LETTERS.update({c: k for c, k in zip("ASDFGHJKL", range(30, 39))})
+LETTERS.update({c: k for c, k in zip("ZXCVBNM", range(44, 51))})
+SHIFTS, METAS = {KEY_LEFTSHIFT, KEY_RIGHTSHIFT}, {KEY_LEFTMETA, KEY_RIGHTMETA}
+OTHERS = {KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT}   # chord must not include these
+TRIGGER_NAME = os.environ.get("ROTATE_HOTKEY_KEY", "V").upper()
+TRIGGER_KEY = LETTERS[TRIGGER_NAME] if TRIGGER_NAME in LETTERS else int(TRIGGER_NAME)
+CMD = shlex.split(os.environ.get("ROTATE_HOTKEY_CMD", os.path.expanduser("~/.local/bin/rotate-monitor") + " next"))
+EVENT = struct.Struct("llHHi")          # struct input_event on 64-bit Linux: timeval, type, code, value
+EV_KEY = 1
+DEBOUNCE = 0.5
+
+
+def keyboards() -> list[str]:
+    """Event devices that look like keyboards (kbd handler + LEDs)."""
+    forced = os.environ.get("ROTATE_HOTKEY_DEVICES")
+    if forced:
+        return [p for p in forced.split(",") if p]
+    out = []
+    try:
+        blocks = open("/proc/bus/input/devices").read().strip().split("\n\n")
+    except OSError:
+        return out
+    for b in blocks:
+        h = re.search(r"Handlers=(.*)", b)
+        if h and "kbd" in h.group(1) and "leds" in h.group(1):
+            m = re.search(r"event\d+", h.group(1))
+            if m:
+                out.append(f"/dev/input/{m.group(0)}")
+    return out
+
+
+def main() -> None:
+    fds: dict[int, str] = {}
+    pressed: set[int] = set()
+    last = 0.0
+    last_scan = 0.0
+    print(f"rotate-monitor-hotkey: watching for Super+Shift+{TRIGGER_NAME} -> {' '.join(CMD)}", flush=True)
+    while True:
+        now = time.monotonic()
+        if now - last_scan > 5:                      # pick up keyboards plugged in later
+            last_scan = now
+            for path in keyboards():
+                if path not in fds.values():
+                    try:
+                        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                        fds[fd] = path
+                        print(f"  reading {path}", flush=True)
+                    except OSError as exc:
+                        print(f"  cannot open {path}: {exc.strerror}", file=sys.stderr, flush=True)
+        if not fds:
+            time.sleep(2)
+            continue
+        ready, _, _ = select.select(list(fds), [], [], 2)
+        for fd in ready:
+            try:
+                data = os.read(fd, EVENT.size * 32)
+            except BlockingIOError:
+                continue
+            except OSError:                          # device unplugged
+                os.close(fd)
+                print(f"  lost {fds.pop(fd)}", flush=True)
+                continue
+            if not data:                             # FIFO writer closed (test mode) or device gone
+                if os.environ.get("ROTATE_HOTKEY_DEVICES"):
+                    continue
+                os.close(fd)
+                fds.pop(fd, None)
+                continue
+            for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                _, _, etype, code, value = EVENT.unpack_from(data, off)
+                if etype != EV_KEY:
+                    continue
+                if value == 0:
+                    pressed.discard(code)
+                    continue
+                if value == 1:
+                    pressed.add(code)
+                    if (code == TRIGGER_KEY and pressed & SHIFTS and pressed & METAS and not pressed & OTHERS):
+                        t = time.monotonic()
+                        if t - last >= DEBOUNCE:     # ignore key repeat / double taps
+                            last = t
+                            try:
+                                subprocess.Popen(CMD, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                                print("  chord pressed -> rotate", flush=True)
+                            except OSError as exc:
+                                print(f"  could not run {CMD[0]}: {exc}", file=sys.stderr, flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

@@ -24,7 +24,23 @@
       programs.dconf.enable = true;
       programs.gdk-pixbuf.modulePackages = [ pkgs.librsvg ];
 
-      programs.nix-ld.enable = true;
+      programs.nix-ld = {
+        enable = true;
+        libraries = with pkgs; [
+          stdenv.cc.cc
+          zlib
+          zstd
+          glib
+          libglvnd
+          libxkbcommon
+          libx11
+          libxi
+          libxcb
+          wayland
+          level-zero
+          onetbb
+        ];
+      };
       xdg.portal.enable = true;
       services.flatpak.enable = true;
     }

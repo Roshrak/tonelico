@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Adjust left-channel gain (iem_left_gain Mult) in PipeWire iem-balance.conf."""
+
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CONF_PATH = Path.home() / ".config/pipewire/pipewire.conf.d/iem-balance.conf"
+BAK_PATH = CONF_PATH.with_name(CONF_PATH.name + ".bak")
+UNITS = ("pipewire.service", "pipewire-pulse.service", "wireplumber.service")
+USAGE = "Usage: iem-left {show|down|up|set <dB>}  (dB <= 0, Mult capped at 1.0)"
+
+LEFT_NODE_RE = re.compile(
+    r"(name\s*=\s*iem_left_gain\b.*?control\s*=\s*\{.*?\"Mult\"\s*=\s*)"
+    r"([0-9]+(?:\.[0-9]+)?)",
+    re.DOTALL,
+)
+RIGHT_NODE_RE = re.compile(
+    r"name\s*=\s*iem_right_gain\b.*?control\s*=\s*\{.*?\}",
+    re.DOTALL,
+)
+
+
+def mult_to_db(mult: float) -> float:
+    db = 20.0 * math.log10(mult)
+    return 0.0 if abs(db) < 1e-9 else db
+
+
+def format_mult(val: float) -> str:
+    if val >= 0.9995:
+        return "1.0"
+    rounded = float(f"{val:.3g}")
+    if rounded >= 1.0:
+        return "1.0"
+    return f"{rounded:.6f}".rstrip("0").rstrip(".")
+
+
+def read_conf() -> tuple[str, float, str]:
+    if not CONF_PATH.is_file():
+        sys.exit(f"Error: config not found: {CONF_PATH}")
+    text = CONF_PATH.read_text(encoding="utf-8")
+    left_matches = list(LEFT_NODE_RE.finditer(text))
+    if len(left_matches) != 1:
+        sys.exit(
+            f"Error: expected exactly 1 iem_left_gain Mult entry, found {len(left_matches)}"
+        )
+    right_matches = list(RIGHT_NODE_RE.finditer(text))
+    if len(right_matches) != 1:
+        sys.exit(
+            f"Error: expected exactly 1 iem_right_gain block, found {len(right_matches)}"
+        )
+    mult = float(left_matches[0].group(2))
+    if not math.isfinite(mult) or mult <= 0.0:
+        sys.exit(f"Error: invalid current Mult value: {mult}")
+    return text, mult, right_matches[0].group(0)
+
+
+def atomic_write(path: Path, content: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def apply_new_mult(old_text: str, old_right_block: str, new_mult: float) -> tuple[str, float]:
+    if not math.isfinite(new_mult) or new_mult <= 0.0:
+        sys.exit("Refused: resulting Mult must be > 0.0 and <= 1.0 (0 dB).")
+    if new_mult > 1.0:
+        sys.exit("Refused: Mult is capped at 1.0 (0 dB); values above 1.0 are not allowed.")
+
+    mult_str = format_mult(new_mult)
+    final_mult = float(mult_str)
+    if final_mult > 1.0 or final_mult <= 0.0:
+        sys.exit("Refused: Mult is capped at 1.0 (0 dB).")
+
+    new_text, count = LEFT_NODE_RE.subn(rf"\g<1>{mult_str}", old_text, count=1)
+    if count != 1:
+        sys.exit("Error: failed to update iem_left_gain Mult cleanly.")
+
+    # Hard invariant: iem_right_gain must remain byte-for-byte untouched.
+    new_right_matches = list(RIGHT_NODE_RE.finditer(new_text))
+    if len(new_right_matches) != 1 or new_right_matches[0].group(0) != old_right_block:
+        sys.exit("Error: safety check failed (iem_right_gain block changed); aborting.")
+
+    st_mode = CONF_PATH.stat().st_mode & 0o777
+    atomic_write(BAK_PATH, old_text, mode=st_mode)
+    atomic_write(CONF_PATH, new_text, mode=st_mode)
+
+    print("Applying change: restarting PipeWire/WirePlumber (audio will blip briefly)...")
+    subprocess.run(["systemctl", "--user", "restart", *UNITS], check=True)
+    time.sleep(1.5)
+    return mult_str, final_mult
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(USAGE)
+        return 0 if (len(argv) >= 2 and argv[1] in ("-h", "--help")) else 2
+
+    cmd = argv[1]
+    old_text, cur_mult, old_right_block = read_conf()
+    cur_db = mult_to_db(cur_mult)
+
+    if cmd == "show":
+        if len(argv) != 2:
+            print(USAGE, file=sys.stderr)
+            return 2
+        print(f"iem_left_gain Mult = {format_mult(cur_mult)} ({cur_db:.2f} dB)")
+        return 0
+
+    if cmd == "down":
+        if len(argv) != 2:
+            print(USAGE, file=sys.stderr)
+            return 2
+        target_db = cur_db - 0.5
+        if target_db < -60.0:
+            sys.exit("Refused: minimum allowed gain is -60.0 dB.")
+        new_mult = 10.0 ** (target_db / 20.0)
+    elif cmd == "up":
+        if len(argv) != 2:
+            print(USAGE, file=sys.stderr)
+            return 2
+        if cur_mult >= 1.0:
+            sys.exit("Refused: Mult is already at 1.0 (0.00 dB) cap.")
+        target_db = cur_db + 0.5
+        if target_db > 0.0:
+            target_db = 0.0
+        new_mult = 10.0 ** (target_db / 20.0)
+    elif cmd == "set":
+        if len(argv) != 3:
+            print(USAGE, file=sys.stderr)
+            return 2
+        try:
+            target_db = float(argv[2])
+        except ValueError:
+            sys.exit(f"Refused: invalid dB value {argv[2]!r}. {USAGE}")
+        if not math.isfinite(target_db):
+            sys.exit("Refused: dB must be a finite number <= 0.")
+        if target_db > 0.0:
+            sys.exit(f"Refused: {target_db:g} dB exceeds 0 dB cap (Mult <= 1.0).")
+        if target_db < -60.0:
+            sys.exit("Refused: minimum allowed gain is -60.0 dB.")
+        new_mult = 10.0 ** (target_db / 20.0)
+    else:
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    mult_str, final_mult = apply_new_mult(old_text, old_right_block, new_mult)
+    final_db = mult_to_db(final_mult)
+    print(f"iem_left_gain Mult = {mult_str} ({final_db:.2f} dB)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

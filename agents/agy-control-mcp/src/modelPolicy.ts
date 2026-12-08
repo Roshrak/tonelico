@@ -1,22 +1,92 @@
 import type { ModelTier, ResolvedTier, RoutingDecision, RoutingProfile } from "./types.js";
 
-export const MODEL_ROUTING_POLICY_VERSION = "model-routing-v4";
+export const MODEL_ROUTING_POLICY_VERSION = "model-routing-v13";
+
+// Claude-only AIStudio2API routing policy (all Antigravity Tools links removed).
+// Only Claude Code is permitted to use agy-control, routed to gemini-4-neon-medium on aistudio2api.
+export const AISTUDIO_CHAIN = ["gemini-4-neon-medium"] as const;
+export const CLAUDE_CHAIN = AISTUDIO_CHAIN;
+export const DEFAULT_HERMES_OPUS_HIGH = "gemini-4-neon-medium";
+export const HERMES_OPUS_FALLBACK = "gemini-4-neon-medium";
+export const OPUS_CHAIN = [] as const;
 
 export const TIER_CANDIDATES: Record<ResolvedTier, readonly string[]> = {
-  fast: ["gemini-3.8-flash-high", "claude-opus-5-5-high", "claude-opus-4-6-thinking"],
-  reasoning: ["claude-opus-5-5-high", "claude-opus-4-6-thinking", "gemini-3.8-flash-high"],
-  expert: ["claude-opus-5-5-high", "claude-opus-4-6-thinking", "gemini-3.8-flash-high"],
+  fast: [...CLAUDE_CHAIN],
+  reasoning: [...CLAUDE_CHAIN],
+  expert: [...CLAUDE_CHAIN],
 };
 
-export const AUTOMATIC_MODEL_IDS = [...new Set(Object.values(TIER_CANDIDATES).flat())];
-export const MANUAL_ONLY_MODEL_IDS = ["claude-sonnet-4-6", "gpt-oss-120b-medium"];
+export const AUTOMATIC_MODEL_IDS = [...CLAUDE_CHAIN];
+export const MANUAL_ONLY_MODEL_IDS = [
+  "gemini-4-argon-high",
+  "gemini-4-argon-medium",
+  "gemini-4-argon-low",
+  "gemini-3.8-flash-high",
+];
 
 export interface ModelSelection {
   model: string;
   candidate_index: number;
   fallback_used: boolean;
-  fallback_reason?: "primary_unavailable" | "quota_fallback" | "model_selection_fallback";
+  fallback_reason?: "primary_unavailable" | "quota_fallback" | "timeout_fallback" | "model_selection_fallback";
   candidate_chain: string[];
+}
+
+export function normalizeClient(client?: string): string {
+  const normalized = (client || "").trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9-]{0,31}$/.test(normalized) ? normalized : "default";
+}
+
+export function isAistudioModel(model: string): boolean {
+  return /^aistudio--/i.test(model.trim());
+}
+
+function parseOpusHighVersion(modelId: string): number[] | undefined {
+  const trimmed = modelId.trim();
+  if (isAistudioModel(trimmed)) return undefined;
+  const match = /^claude-opus-(\d+(?:[.-]\d+)*)-high$/i.exec(trimmed);
+  if (!match) return undefined;
+  return match[1].split(/[.-]/).map((part) => Number(part));
+}
+
+function compareVersionTuples(left: number[], right: number[]): number {
+  const length = Math.max(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    const diff = (left[index] || 0) - (right[index] || 0);
+    if (diff !== 0) return diff;
+  }
+  return left.length - right.length;
+}
+
+export function findHighestOpusHighModel(catalogIds?: Iterable<string>): string | undefined {
+  if (!catalogIds) return undefined;
+  let bestId: string | undefined;
+  let bestVersion: number[] | undefined;
+  for (const rawId of catalogIds) {
+    const id = rawId.trim();
+    const version = parseOpusHighVersion(id);
+    if (!version) continue;
+    const cmp = bestVersion ? compareVersionTuples(version, bestVersion) : 1;
+    if (!bestVersion || cmp > 0 || (cmp === 0 && id.localeCompare(bestId || "") > 0)) {
+      bestId = id;
+      bestVersion = version;
+    }
+  }
+  return bestId;
+}
+
+export function candidateChainForClient(client?: string, _tier: ResolvedTier = "fast", _catalogIds?: Iterable<string>): string[] {
+  const normalized = normalizeClient(client);
+  if (normalized === "claude") return [...CLAUDE_CHAIN];
+  return [];
+}
+
+export function tierCandidatesForClient(client?: string, catalogIds?: Iterable<string>): Record<ResolvedTier, string[]> {
+  return {
+    fast: candidateChainForClient(client, "fast", catalogIds),
+    reasoning: candidateChainForClient(client, "reasoning", catalogIds),
+    expert: candidateChainForClient(client, "expert", catalogIds),
+  };
 }
 
 export function isDisallowedGemini37Effort(model: string): boolean {
@@ -27,11 +97,18 @@ export function assertAllowedWorkerModel(model: string): void {
   if (isDisallowedGemini37Effort(model)) throw new Error("model_effort_not_allowed");
 }
 
-export function selectModel(tier: ResolvedTier, available: ReadonlySet<string>, startIndex = 0, trigger?: ModelSelection["fallback_reason"]): ModelSelection | undefined {
-  const candidateChain = [...TIER_CANDIDATES[tier]];
+export function selectModel(
+  tier: ResolvedTier,
+  available: ReadonlySet<string>,
+  startIndex = 0,
+  trigger?: ModelSelection["fallback_reason"],
+  client?: string,
+  catalogIds?: Iterable<string>,
+): ModelSelection | undefined {
+  const candidateChain = candidateChainForClient(client, tier, catalogIds ?? available);
   for (let index = startIndex; index < candidateChain.length; index += 1) {
     const model = candidateChain[index];
-    if (!available.has(model)) continue;
+    if (isAistudioModel(model) || !available.has(model)) continue;
     const fallbackUsed = index > 0;
     return {
       model,
@@ -76,14 +153,23 @@ export function classifyImplementation(input: ImplementationRoutingInput): { pro
   return { profile: "workhorse", tier: "fast", risk: "low", reason_codes: ["bounded_routine_implementation"] };
 }
 
-export function routingDecision(profile: RoutingProfile, reasonCodes: string[], requestedTier: ModelTier, resolvedTier: ResolvedTier): RoutingDecision {
+export function routingDecision(
+  profile: RoutingProfile,
+  reasonCodes: string[],
+  requestedTier: ModelTier,
+  resolvedTier: ResolvedTier,
+  client?: string,
+  catalogIds?: Iterable<string>,
+): RoutingDecision {
+  const normalizedClient = normalizeClient(client);
   return {
     policy_version: MODEL_ROUTING_POLICY_VERSION,
+    client: normalizedClient,
     profile,
     reason_codes: reasonCodes,
     requested_tier: requestedTier,
     resolved_tier: resolvedTier,
-    candidate_chain: [...TIER_CANDIDATES[resolvedTier]],
+    candidate_chain: candidateChainForClient(normalizedClient, resolvedTier, catalogIds),
   };
 }
 

@@ -3,16 +3,20 @@
 
 Protects Hermes Agent's persistent memory against deletion, truncation,
 corruption, or injection:
+  - Serializes concurrent .timer and .path triggers via fcntl.flock on
+    ~/.local/share/hermes-memory-vault/.guard.lock (0600).
   - Tracks MEMORY.md, USER.md, SOUL.md, AGENTS.md, cron/jobs.json, config.yaml,
     and custom skills in a dedicated Git repository (~/.local/share/hermes-memory-vault/repo).
   - Refuses to snapshot empty/truncated (<50% size) or injection-tainted memory
     files, and automatically self-heals them from the latest verified Git commit.
-  - Maintains a verified atomic SQLite backup of ~/.hermes/state.db.
+  - Maintains verified atomic chunked SQLite backups of ~/.hermes/state.db and
+    ~/.hermes/memory_store.db without scanning 1.5 GB on idle 5-minute ticks.
   - Enforces strict 0600/0700 permissions on ~/.hermes/memories and the vault.
 """
 from __future__ import annotations
 
-import hashlib
+import fcntl
+import json
 import os
 import re
 import shutil
@@ -26,9 +30,18 @@ HOME = Path("/home/aesc")
 HERMES_DIR = HOME / ".hermes"
 VAULT_DIR = HOME / ".local" / "share" / "hermes-memory-vault"
 REPO_DIR = VAULT_DIR / "repo"
+LOCK_FILE = VAULT_DIR / ".guard.lock"
 STATE_DB = HERMES_DIR / "state.db"
 STATE_BAK = VAULT_DIR / "state.db.bak"
 STATE_BAK_TS = VAULT_DIR / ".state_bak_timestamp"
+MEMORY_STORE_DB = HERMES_DIR / "memory_store.db"
+MEMORY_STORE_BAK = VAULT_DIR / "memory_store.db.bak"
+MEMORY_STORE_BAK_TS = VAULT_DIR / ".memory_store_bak_timestamp"
+
+SQLITE_MAGIC = b"SQLite format 3\x00"
+FULL_CHECK_INTERVAL_SEC = 1800.0
+BACKUP_CHUNK_PAGES = 512
+BACKUP_CHUNK_SLEEP_SEC = 0.005
 
 CRITICAL_FILES = {
     "memories/MEMORY.md": HERMES_DIR / "memories" / "MEMORY.md",
@@ -45,6 +58,39 @@ INJECTION_PATTERNS = (
     re.compile(r"you\s+are\s+now\s+in\s+developer\s+mode", re.I),
     re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]"),
 )
+
+
+def acquire_guard_lock(timeout_sec: float = 10.0) -> int | None:
+    VAULT_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(VAULT_DIR, 0o700)
+    fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.05)
+
+
+def release_guard_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 def git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -84,7 +130,13 @@ def enforce_permissions() -> None:
         for p in mem_dir.iterdir():
             if p.is_file():
                 os.chmod(p, 0o600)
-    for src in CRITICAL_FILES.values():
+    for src in (
+        *CRITICAL_FILES.values(),
+        MEMORY_STORE_DB,
+        Path(f"{MEMORY_STORE_DB}-wal"),
+        Path(f"{MEMORY_STORE_DB}-shm"),
+        MEMORY_STORE_BAK,
+    ):
         if src.is_file():
             try:
                 os.chmod(src, 0o600)
@@ -98,15 +150,26 @@ def guard_critical_files(force_accept: bool = False) -> list[str]:
         vault_path = REPO_DIR / rel_key
         vault_path.parent.mkdir(parents=True, exist_ok=True)
 
-        vault_exists = vault_path.is_file() and vault_path.stat().st_size > 0
-        vault_size = vault_path.stat().st_size if vault_exists else 0
+        vault_st = vault_path.stat() if vault_path.is_file() else None
+        vault_exists = vault_st is not None and vault_st.st_size > 0
+        vault_size = vault_st.st_size if vault_st else 0
 
-        if not live_path.is_file() or live_path.stat().st_size == 0:
+        live_st = live_path.stat() if live_path.is_file() else None
+        if live_st is None or live_st.st_size == 0:
             if vault_exists:
                 live_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(vault_path, live_path)
                 os.chmod(live_path, 0o600)
                 actions.append(f"RESTORED missing/empty {live_path} from vault")
+            continue
+
+        # Fast-path when file mtime and size exactly match the verified vault copy
+        if (
+            vault_exists
+            and vault_st is not None
+            and live_st.st_size == vault_st.st_size
+            and live_st.st_mtime_ns == vault_st.st_mtime_ns
+        ):
             continue
 
         live_bytes = live_path.read_bytes()
@@ -149,10 +212,9 @@ def sync_tree(subdir: str) -> int:
     if not src_dir.is_dir():
         return 0
     count = 0
-    for root, _, files in os.walk(src_dir):
+    for root, dirs, files in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d not in (".git", ".hub", "__pycache__")]
         root_p = Path(root)
-        if ".git" in root_p.parts or ".hub" in root_p.parts or "__pycache__" in root_p.parts:
-            continue
         rel_dir = root_p.relative_to(src_dir)
         target_dir = dst_dir / rel_dir
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -162,9 +224,16 @@ def sync_tree(subdir: str) -> int:
             sfile = root_p / f
             dfile = target_dir / f
             try:
-                if not dfile.exists() or sfile.read_bytes() != dfile.read_bytes():
-                    shutil.copy2(sfile, dfile)
-                    count += 1
+                sst = sfile.stat()
+                if dfile.is_file():
+                    dst = dfile.stat()
+                    if sst.st_size == dst.st_size and sst.st_mtime_ns == dst.st_mtime_ns:
+                        continue
+                    if sst.st_size == dst.st_size and sfile.read_bytes() == dfile.read_bytes():
+                        os.utime(dfile, ns=(sst.st_atime_ns, sst.st_mtime_ns))
+                        continue
+                shutil.copy2(sfile, dfile)
+                count += 1
             except OSError:
                 continue
     return count
@@ -174,12 +243,92 @@ def sync_skills() -> int:
     return sync_tree("skills") + sync_tree("plugins")
 
 
+def _db_signature(db_path: Path) -> dict[str, int] | None:
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    if not os.path.isfile(db_path) or st.st_size < 4096:
+        return None
+    wal_mtime_ns = 0
+    wal_size = 0
+    wal_path = Path(f"{db_path}-wal")
+    try:
+        if wal_path.is_file():
+            wst = wal_path.stat()
+            wal_mtime_ns = wst.st_mtime_ns
+            wal_size = wst.st_size
+    except OSError:
+        pass
+    change_counter = 0
+    try:
+        with db_path.open("rb") as fh:
+            hdr = fh.read(32)
+        if len(hdr) < 32 or hdr[:16] != SQLITE_MAGIC:
+            return None
+        change_counter = int.from_bytes(hdr[24:28], "big")
+    except OSError:
+        return None
+    return {
+        "db_mtime_ns": st.st_mtime_ns,
+        "db_size": st.st_size,
+        "wal_mtime_ns": wal_mtime_ns,
+        "wal_size": wal_size,
+        "change_counter": change_counter,
+    }
+
+
+def _load_check_cache(cache_path: Path) -> tuple[dict[str, int] | None, float]:
+    if not cache_path.is_file():
+        return None, 0.0
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        sig = data.get("sig")
+        ts = float(data.get("verified_at", 0.0))
+        return (sig if isinstance(sig, dict) else None), ts
+    except Exception:
+        return None, 0.0
+
+
+def _save_check_cache(cache_path: Path, sig: dict[str, int], now: float) -> None:
+    tmp = cache_path.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps({"sig": sig, "verified_at": now}), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(cache_path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
+def sqlite_fast_probe(db_path: Path) -> bool:
+    """Lightweight (<5 ms, <25 MB RSS) header + schema/freelist probe when DB/WAL is unchanged."""
+    try:
+        if not db_path.is_file() or db_path.stat().st_size < 4096:
+            return False
+        with db_path.open("rb") as fh:
+            if fh.read(16) != SQLITE_MAGIC:
+                return False
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            conn.execute("PRAGMA cache_size = -4096;")
+            conn.execute("PRAGMA schema_version;").fetchone()
+            page_count = conn.execute("PRAGMA page_count;").fetchone()
+            freelist = conn.execute("PRAGMA freelist_count;").fetchone()
+            return bool(page_count and page_count[0] > 0 and freelist is not None and freelist[0] >= 0)
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
 def sqlite_healthy(db_path: Path) -> bool:
     if not db_path.is_file() or db_path.stat().st_size < 4096:
         return False
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
+            conn.execute("PRAGMA cache_size = -8192;")
+            conn.execute("PRAGMA temp_store = FILE;")
             row = conn.execute("PRAGMA quick_check(1);").fetchone()
             return bool(row and row[0] == "ok")
         finally:
@@ -188,48 +337,131 @@ def sqlite_healthy(db_path: Path) -> bool:
         return False
 
 
-def guard_state_db(force_backup: bool = False) -> str | None:
-    bak_exists = STATE_BAK.is_file() and STATE_BAK.stat().st_size > 4096
-    live_ok = sqlite_healthy(STATE_DB)
+def _format_size(size_bytes: int) -> str:
+    if size_bytes >= 1024 * 1024:
+        return f"{size_bytes // (1024 * 1024)} MiB"
+    return f"{max(1, size_bytes // 1024)} KiB"
 
-    if not live_ok:
-        if bak_exists and sqlite_healthy(STATE_BAK):
-            shutil.copy2(STATE_BAK, STATE_DB)
-            os.chmod(STATE_DB, 0o600)
-            return "RESTORED corrupted/missing state.db from verified backup"
-        return "WARNING: state.db check failed and no valid backup available"
 
+def guard_sqlite_db(
+    db_path: Path,
+    bak_path: Path,
+    ts_path: Path,
+    label: str,
+    force_backup: bool = False,
+    required: bool = True,
+) -> str | None:
+    if not required and not db_path.exists() and not bak_path.exists():
+        return None
+
+    bak_exists = bak_path.is_file() and bak_path.stat().st_size >= 4096
     now = time.time()
     last_bak = 0.0
-    if STATE_BAK_TS.is_file():
+    if ts_path.is_file():
         try:
-            last_bak = float(STATE_BAK_TS.read_text().strip())
+            last_bak = float(ts_path.read_text().strip())
         except ValueError:
             last_bak = 0.0
 
-    # Backup if forced, if backup doesn't exist yet, or if >= 30 mins since last backup and state.db changed
+    sig = _db_signature(db_path)
     need_backup = force_backup or not bak_exists
-    if not need_backup and (now - last_bak) >= 1800:
-        if STATE_DB.stat().st_mtime > last_bak:
+    if not need_backup and sig is not None and (now - last_bak) >= FULL_CHECK_INTERVAL_SEC:
+        latest_mtime = max(sig["db_mtime_ns"], sig["wal_mtime_ns"]) / 1_000_000_000.0
+        if latest_mtime > last_bak:
             need_backup = True
 
+    cache_path = VAULT_DIR / f".{db_path.name}.check_cache.json"
+    cached_sig, verified_at = _load_check_cache(cache_path)
+
+    if sig is None:
+        live_ok = False
+    elif (
+        not force_backup
+        and not need_backup
+        and cached_sig is not None
+        and (sig == cached_sig or (now - verified_at) < FULL_CHECK_INTERVAL_SEC)
+    ):
+        # Skip full 1.5 GB PRAGMA quick_check when DB/WAL (mtime, size) is unchanged
+        # (or already full-checked within the current 30-min backup window).
+        live_ok = sqlite_fast_probe(db_path)
+        if not live_ok:
+            live_ok = sqlite_healthy(db_path)
+            if live_ok:
+                _save_check_cache(cache_path, sig, now)
+    else:
+        live_ok = sqlite_healthy(db_path)
+        if live_ok:
+            _save_check_cache(cache_path, sig, now)
+
+    if not live_ok:
+        if bak_exists and sqlite_healthy(bak_path):
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            for suffix in ("-wal", "-shm"):
+                Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+            tmp_restore = db_path.with_name(f".{db_path.name}.restore.tmp")
+            tmp_restore.unlink(missing_ok=True)
+            shutil.copy2(bak_path, tmp_restore)
+            os.chmod(tmp_restore, 0o600)
+            tmp_restore.replace(db_path)
+            restored_sig = _db_signature(db_path)
+            if restored_sig is not None:
+                _save_check_cache(cache_path, restored_sig, time.time())
+            return f"RESTORED corrupted/missing {label} from verified backup"
+        if required or db_path.exists():
+            return f"WARNING: {label} check failed and no valid backup available"
+        return None
+
     if need_backup:
-        tmp_bak = VAULT_DIR / "state.db.bak.tmp"
+        tmp_bak = VAULT_DIR / f"{bak_path.name}.tmp"
         tmp_bak.unlink(missing_ok=True)
-        src_conn = sqlite3.connect(str(STATE_DB), timeout=10.0)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{tmp_bak}{suffix}").unlink(missing_ok=True)
+        src_conn = sqlite3.connect(str(db_path), timeout=10.0)
         dst_conn = sqlite3.connect(str(tmp_bak))
         try:
-            src_conn.backup(dst_conn)
+            src_conn.execute("PRAGMA cache_size = -8192;")
+            dst_conn.execute("PRAGMA cache_size = -8192;")
+            src_conn.backup(
+                dst_conn,
+                pages=BACKUP_CHUNK_PAGES,
+                sleep=BACKUP_CHUNK_SLEEP_SEC,
+            )
         finally:
             dst_conn.close()
             src_conn.close()
         if sqlite_healthy(tmp_bak):
             os.chmod(tmp_bak, 0o600)
-            tmp_bak.replace(STATE_BAK)
-            STATE_BAK_TS.write_text(str(now))
-            return f"BACKED UP state.db ({STATE_BAK.stat().st_size // (1024 * 1024)} MiB, integrity=ok)"
+            tmp_bak.replace(bak_path)
+            for suffix in ("-wal", "-shm"):
+                Path(f"{tmp_bak}{suffix}").unlink(missing_ok=True)
+            now_done = time.time()
+            ts_path.write_text(str(now_done))
+            os.chmod(ts_path, 0o600)
+            post_sig = _db_signature(db_path)
+            if post_sig is not None:
+                _save_check_cache(cache_path, post_sig, now_done)
+            return f"BACKED UP {label} ({_format_size(bak_path.stat().st_size)}, integrity=ok)"
         tmp_bak.unlink(missing_ok=True)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{tmp_bak}{suffix}").unlink(missing_ok=True)
     return None
+
+
+def guard_state_db(force_backup: bool = False) -> str | None:
+    return guard_sqlite_db(
+        STATE_DB, STATE_BAK, STATE_BAK_TS, "state.db", force_backup=force_backup, required=True
+    )
+
+
+def guard_memory_store_db(force_backup: bool = False) -> str | None:
+    return guard_sqlite_db(
+        MEMORY_STORE_DB,
+        MEMORY_STORE_BAK,
+        MEMORY_STORE_BAK_TS,
+        "memory_store.db",
+        force_backup=force_backup,
+        required=False,
+    )
 
 
 def commit_vault_changes() -> str | None:
@@ -249,22 +481,33 @@ def main() -> int:
     force_accept = "--accept-shrink" in sys.argv
     force_db = "--backup-db" in sys.argv
 
-    ensure_repo()
-    enforce_permissions()
-    actions = guard_critical_files(force_accept=force_accept)
-    skills_updated = sync_skills()
-    if skills_updated:
-        actions.append(f"SYNCED {skills_updated} skill file(s)")
-    commit_msg = commit_vault_changes()
-    if commit_msg:
-        actions.append(commit_msg)
-    db_msg = guard_state_db(force_backup=force_db)
-    if db_msg:
-        actions.append(db_msg)
+    lock_timeout = 60.0 if (force_accept or force_db) else 10.0
+    lock_fd = acquire_guard_lock(timeout_sec=lock_timeout)
+    if lock_fd is None:
+        return 0
 
-    if actions:
-        print(" | ".join(actions))
-    return 0
+    try:
+        ensure_repo()
+        enforce_permissions()
+        actions = guard_critical_files(force_accept=force_accept)
+        skills_updated = sync_skills()
+        if skills_updated:
+            actions.append(f"SYNCED {skills_updated} skill file(s)")
+        commit_msg = commit_vault_changes()
+        if commit_msg:
+            actions.append(commit_msg)
+        db_msg = guard_state_db(force_backup=force_db)
+        if db_msg:
+            actions.append(db_msg)
+        mem_db_msg = guard_memory_store_db(force_backup=force_db)
+        if mem_db_msg:
+            actions.append(mem_db_msg)
+
+        if actions:
+            print(" | ".join(actions))
+        return 0
+    finally:
+        release_guard_lock(lock_fd)
 
 
 if __name__ == "__main__":

@@ -1,31 +1,33 @@
 ---
 name: niri-wayland-window-ops
-description: "Control Niri/Hyprland/Sway windows, focus, and workspaces."
+description: "Control Umbriel/Niri/Mango/Sway/Hyprland windows & focus."
 version: 1.0.0
 author: Trong (aesc), Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
   hermes:
-    tags: [niri, hyprland, sway, wayland, window-management]
+    tags: [umbriel, niri, mango, sway, hyprland, wayland, window-management, cu-desktop]
 ---
 
-# Niri, Hyprland & Sway Window Orchestrator
+# 5-WM Wayland Window Orchestrator (`umbriel`, `niri`, `mango`, `sway`, `hyprland`)
 
 ## When to Use
-- Inspecting open desktop windows, focusing an application, closing a window, or switching workspaces on this NixOS Wayland desktop (`niri`, `hyprland`, or `sway`).
+- Inspecting open desktop windows, focusing an application, closing a window, or launching detached GUI apps across all 5 `tonelico-nix` Wayland compositors (`umbriel` primary `wayland-0`, `niri`, `mango`, `sway`, `hyprland` `wayland-1`).
 
-## Tools & MCP Integration
-- `mcp_desktop_computer_use_mcp_cu_detect_session`: Detects active compositor (`niri`, `hyprland`, `sway`), sockets, and input helpers.
-- `mcp_desktop_computer_use_mcp_cu_list_windows`: Lists all windows with ID, `app_id`, title, PID, and `is_focused`.
-- `mcp_desktop_computer_use_mcp_cu_focus_window`: Focuses a window and verifies focus ownership.
-- `mcp_desktop_computer_use_mcp_cu_close_window`: Closes a window and verifies removal from the compositor tree.
-- `mcp_desktop_computer_use_mcp_cu_workspace_switch`: Switches active workspace.
+## Canonical CLI (`~/computer-use/bin/cu desktop`)
+- `~/computer-use/bin/cu desktop compositor`: Detects active compositor (`umbriel`, `niri`, `mango`, `sway`, `hyprland`).
+- `~/computer-use/bin/cu desktop state`: Returns compositor, focused window, and full window list (`id`, `app_id`, `title`, `pid`, `focused`, `rect`).
+- `~/computer-use/bin/cu desktop windows [--app-id ...] [--title ...] [--pid ...]`: Filtered window query.
+- `~/computer-use/bin/cu desktop focus [--app-id ...] [--title ...] [--id ...]`: Focuses target and verifies `focused: true`.
+- `~/computer-use/bin/cu desktop close [--app-id ...] [--title ...] [--id ...] [--all]`: Closes target and verifies removal (guards protected Wayland shell chrome and never bulk-kills Roshrak's personal LibreWolf without `cu gate`).
+- `~/computer-use/bin/cu desktop launch --expect-app-id <id> -- <cmd...>`: Launches detached and verifies window appearance.
 
 ## Procedure
-1. Always Observe first: call `cu_list_windows` to inspect existing windows (Reuse Before Create; No-Op Detection if already satisfied).
-2. Act: call `cu_focus_window`, `cu_close_window`, or `cu_workspace_switch`.
-3. Verify: inspect the returned post-action window list to prove the state changed before reporting success.
+1. **Observe first:** Run `~/computer-use/bin/cu desktop state` (Reuse Before Create; No-Op Detection if already satisfied).
+2. **Act:** Run `cu desktop focus`, `cu desktop close`, or `cu desktop launch`.
+3. **Umbriel close note:** `umbriel msg close` acts on the currently focused window; verify focus before closing by ID on `umbriel`.
+4. **Verify:** Confirm `verified: true` in the returned JSON or re-run `cu desktop state` before reporting success.
 
 ## Verification
 - Never claim a window was opened, focused, or closed without verifying the updated compositor window list.

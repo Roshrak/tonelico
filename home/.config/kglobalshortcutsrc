@@ -272,11 +272,11 @@ switch to next activity=,,Switch to Next Activity
 switch to previous activity=,,Switch to Previous Activity
 toggle do not disturb=,,Toggle do not disturb
 
-[services][librewolf.desktop]
-_launch=Meta+Z
-
 [services][kitty.desktop]
 _launch=Meta+Return
+
+[services][librewolf.desktop]
+_launch=Meta+Z
 
 [services][org.kde.krunner.desktop]
 _launch=Meta+Space\tAlt+Space\tAlt+F2
@@ -286,7 +286,9 @@ _launch=
 
 [services][org.kde.spectacle.desktop]
 ActiveWindowScreenShot=Ctrl+Print
+CurrentMonitorScreenShot=
 FullScreenScreenShot=Meta+Print
+OpenWithoutScreenshot=
 RectangularRegionScreenShot=Print
 _launch=
 

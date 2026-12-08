@@ -1,26 +1,140 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AUTOMATIC_MODEL_IDS, classifyImplementation, documentAutoTier, isDisallowedGemini37Effort, MODEL_ROUTING_POLICY_VERSION, selectModel, TIER_CANDIDATES } from "../src/modelPolicy.js";
+import {
+  AUTOMATIC_MODEL_IDS,
+  candidateChainForClient,
+  CLAUDE_CHAIN,
+  classifyImplementation,
+  documentAutoTier,
+  findHighestOpusHighModel,
+  isAistudioModel,
+  isDisallowedGemini37Effort,
+  MODEL_ROUTING_POLICY_VERSION,
+  OPUS_CHAIN,
+  routingDecision,
+  selectModel,
+  TIER_CANDIDATES,
+  tierCandidatesForClient,
+} from "../src/modelPolicy.js";
 import { validateTaskObject } from "../src/studyValidation.js";
 
-test("automatic tier policy uses Gemini 3.8 Flash High by default for fast, and Claude Opus High for reasoning/expert", () => {
-  assert.deepEqual(TIER_CANDIDATES, {
-    fast: ["gemini-3.8-flash-high", "claude-opus-5-5-high", "claude-opus-4-6-thinking"],
-    reasoning: ["claude-opus-5-5-high", "claude-opus-4-6-thinking", "gemini-3.8-flash-high"],
-    expert: ["claude-opus-5-5-high", "claude-opus-4-6-thinking", "gemini-3.8-flash-high"],
-  });
-  const available = new Set(AUTOMATIC_MODEL_IDS);
-  assert.deepEqual(["fast", "reasoning", "expert"].map((tier) => selectModel(tier as "fast" | "reasoning" | "expert", available)?.model), ["gemini-3.8-flash-high", "claude-opus-5-5-high", "claude-opus-5-5-high"]);
-  assert.ok(AUTOMATIC_MODEL_IDS.every((model) => !isDisallowedGemini37Effort(model)));
-  assert.equal(MODEL_ROUTING_POLICY_VERSION, "model-routing-v4");
+test("model routing policy v11 is per-client, Antigravity pool only, never aistudio-- IDs", () => {
+  assert.equal(MODEL_ROUTING_POLICY_VERSION, "model-routing-v11");
+  assert.deepEqual(CLAUDE_CHAIN, ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"]);
+  assert.deepEqual(OPUS_CHAIN, ["claude-opus-5-5-high", "claude-opus-4-6-thinking"]);
+  assert.deepEqual(TIER_CANDIDATES, { fast: [...OPUS_CHAIN], reasoning: [...OPUS_CHAIN], expert: [...OPUS_CHAIN] });
+  assert.ok(AUTOMATIC_MODEL_IDS.every((model) => !isAistudioModel(model) && !isDisallowedGemini37Effort(model) && !/sonnet/i.test(model)));
 });
 
-test("controlled fallback stays within Gemini 3.8 High and Claude Opus", () => {
-  const fast = selectModel("fast", new Set(["claude-opus-4-6-thinking"]));
-  const reasoning = selectModel("reasoning", new Set(["claude-opus-4-6-thinking"]));
-  const expert = selectModel("expert", new Set(["gemini-3.8-flash-high"]));
-  assert.deepEqual([fast?.model, reasoning?.model, expert?.model], ["claude-opus-4-6-thinking", "claude-opus-4-6-thinking", "gemini-3.8-flash-high"]);
-  assert.ok([fast, reasoning, expert].every((selection) => selection?.fallback_used));
+test("claude client routes gemini-4-neon-xhigh -> gemini-4-hydrogen-xhigh for every tier and stops when unavailable", () => {
+  const disallowed = [
+    "aistudio--gemini-4-neon-high",
+    "aistudio--gemini-4-hydrogen-high",
+    "aistudio--gemini-4-neon-xhigh",
+    "aistudio--gemini-4-hydrogen-xhigh",
+    "gemini-4-neon-high",
+    "gemini-4-hydrogen-high",
+    "claude-opus-5-5-high",
+    "claude-opus-4-6-thinking",
+    "claude-sonnet-4-6",
+  ];
+  for (const tier of ["fast", "reasoning", "expert"] as const) {
+    assert.deepEqual(candidateChainForClient("claude", tier), ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"]);
+    const primary = selectModel(tier, new Set([...disallowed, "gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"]), 0, undefined, "claude");
+    assert.equal(primary?.model, "gemini-4-neon-xhigh");
+    assert.equal(primary?.fallback_used, false);
+    assert.deepEqual(primary?.candidate_chain, ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"]);
+
+    const secondary = selectModel(tier, new Set([...disallowed, "gemini-4-hydrogen-xhigh"]), 0, undefined, "claude");
+    assert.equal(secondary?.model, "gemini-4-hydrogen-xhigh");
+    assert.equal(secondary?.fallback_used, true);
+    assert.equal(secondary?.fallback_reason, "primary_unavailable");
+
+    // Neither Antigravity xHigh model is available: stop, never fall back to aistudio--, high, or Opus.
+    assert.equal(selectModel(tier, new Set(disallowed), 0, undefined, "claude"), undefined);
+    assert.equal(selectModel(tier, new Set(), 0, undefined, "claude"), undefined);
+  }
+  const decision = routingDecision("workhorse", ["bounded_routine_implementation"], "auto", "fast", "claude");
+  assert.equal(decision.policy_version, "model-routing-v11");
+  assert.equal(decision.client, "claude");
+  assert.deepEqual(decision.candidate_chain, ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"]);
+});
+
+test("hermes client selects the highest-version claude-opus High model from the live catalog, then claude-opus-4-6-thinking, no Sonnet", () => {
+  const disallowed = [
+    "aistudio--claude-opus-9-9-high",
+    "aistudio--gemini-4-hydrogen-high",
+    "claude-sonnet-4-6",
+    "claude-sonnet-6-0-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-hydrogen-xhigh",
+  ];
+  // Current live catalog
+  const currentCatalog = [...disallowed, "claude-opus-5-5-high", "claude-opus-4-6-thinking"];
+  assert.equal(findHighestOpusHighModel(currentCatalog), "claude-opus-5-5-high");
+  for (const tier of ["fast", "reasoning", "expert"] as const) {
+    const primary = selectModel(tier, new Set(currentCatalog), 0, undefined, "hermes", currentCatalog);
+    assert.equal(primary?.model, "claude-opus-5-5-high");
+    assert.equal(primary?.fallback_used, false);
+    assert.deepEqual(primary?.candidate_chain, ["claude-opus-5-5-high", "claude-opus-4-6-thinking"]);
+
+    const fallback = selectModel(tier, new Set([...disallowed, "claude-opus-4-6-thinking"]), 0, "quota_fallback", "hermes", currentCatalog);
+    assert.equal(fallback?.model, "claude-opus-4-6-thinking");
+    assert.equal(fallback?.fallback_used, true);
+    assert.equal(fallback?.fallback_reason, "quota_fallback");
+
+    // Neither allowed Opus model left: stop, never Sonnet, never Gemini, never aistudio--.
+    assert.equal(selectModel(tier, new Set(disallowed), 0, undefined, "hermes", currentCatalog), undefined);
+  }
+
+  // Newer Opus High in live catalog (numeric version comparison: 5-10 > 5-5, 6-0 > 5-10)
+  const newerCatalog = [...disallowed, "claude-opus-5-5-high", "claude-opus-5-10-high", "claude-opus-6-0-high", "claude-opus-4-6-thinking"];
+  assert.equal(findHighestOpusHighModel(newerCatalog), "claude-opus-6-0-high");
+  assert.equal(findHighestOpusHighModel(["claude-opus-5-5-high", "claude-opus-5-10-high"]), "claude-opus-5-10-high");
+  assert.deepEqual(tierCandidatesForClient("hermes", newerCatalog), {
+    fast: ["claude-opus-6-0-high", "claude-opus-4-6-thinking"],
+    reasoning: ["claude-opus-6-0-high", "claude-opus-4-6-thinking"],
+    expert: ["claude-opus-6-0-high", "claude-opus-4-6-thinking"],
+  });
+
+  // When highest live Opus High is cooled down (present in catalogIds, absent from available), go straight to 4-6-thinking.
+  const cooledDownAvailable = new Set([...disallowed, "claude-opus-5-5-high", "claude-opus-4-6-thinking"]);
+  const afterExhaustion = selectModel("reasoning", cooledDownAvailable, 0, "quota_fallback", "hermes", newerCatalog);
+  assert.equal(afterExhaustion?.model, "claude-opus-4-6-thinking");
+  assert.equal(afterExhaustion?.fallback_used, true);
+  assert.deepEqual(afterExhaustion?.candidate_chain, ["claude-opus-6-0-high", "claude-opus-4-6-thinking"]);
+
+  // Catalog with only 4-6-thinking (no claude-opus-*-high at all) still falls back to 4-6-thinking.
+  const onlyThinking = new Set([...disallowed, "claude-opus-4-6-thinking"]);
+  const fallbackOnly = selectModel("expert", onlyThinking, 0, undefined, "hermes", onlyThinking);
+  assert.equal(fallbackOnly?.model, "claude-opus-4-6-thinking");
+  assert.equal(fallbackOnly?.fallback_used, true);
+});
+
+test("all other clients keep the current Opus chain (5.5 High -> 4.6 thinking) and stop when unavailable", () => {
+  const otherPool = [
+    "aistudio--gemini-4-hydrogen-high",
+    "aistudio--gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-hydrogen-xhigh",
+    "claude-sonnet-4-6",
+    "claude-opus-6-0-high",
+  ];
+  for (const client of ["codex", "opencode", "default", undefined] as const) {
+    for (const tier of ["fast", "reasoning", "expert"] as const) {
+      const primary = selectModel(tier, new Set([...otherPool, "claude-opus-5-5-high", "claude-opus-4-6-thinking"]), 0, undefined, client);
+      assert.equal(primary?.model, "claude-opus-5-5-high");
+      assert.equal(primary?.fallback_used, false);
+      assert.deepEqual(primary?.candidate_chain, ["claude-opus-5-5-high", "claude-opus-4-6-thinking"]);
+
+      const secondary = selectModel(tier, new Set([...otherPool, "claude-opus-4-6-thinking"]), 0, undefined, client);
+      assert.equal(secondary?.model, "claude-opus-4-6-thinking");
+      assert.equal(secondary?.fallback_used, true);
+
+      // Neither Opus 5.5 nor Opus 4.6 available: stop.
+      assert.equal(selectModel(tier, new Set(otherPool), 0, undefined, client), undefined);
+    }
+  }
 });
 
 test("implementation routing profiles distinguish workhorse, deep reasoning, and high-risk debugging", () => {

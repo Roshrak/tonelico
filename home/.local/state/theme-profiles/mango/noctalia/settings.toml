@@ -1,4 +1,4 @@
-config_version = 16
+config_version = 20
 
 [bar.default]
 background_opacity = 0.34999999217689037
@@ -14,6 +14,9 @@ panel_overlap = 0
 radius = 0
 start = [ "launcher", "workspaces" ]
 thickness = 30
+
+[battery]
+warning_threshold = 20
 
 [desktop_widgets]
 enabled = false
@@ -125,6 +128,9 @@ widget_order = [ "lockscreen-login-box@HEADLESS-1", "lockscreen-login-box@HDMI-A
         show_unlock_hint = true
         show_weather = true
 
+[plugins]
+enabled = [ "local/peripheral-battery" ]
+
 [shell]
 button_borders = false
 corner_radius_scale = 0.0
@@ -145,11 +151,11 @@ password_style = "random"
 
 [theme]
 builtin = "Gruvbox"
-community_palette = "Oxocarbon"
+community_palette = "ADW"
 custom_palette = "konachan-com-362509-bikini-bow-braids-breasts-bunny-fang-flowers-gray-eyes-headdress-long-hair-navel-red-hair-ribbons-rose-signed-swimsuit-thighhighs-wristwear-vib"
 mode = "dark"
 source = "wallpaper"
-wallpaper_scheme = "m3-fruit-salad"
+wallpaper_scheme = "m3-monochrome"
 
     [theme.templates]
     builtin_ids = [ "btop", "cava" ]
@@ -159,28 +165,22 @@ wallpaper_scheme = "m3-fruit-salad"
 directory = "/home/aesc/Pictures/Wallpapers"
 
     [wallpaper.default]
-    path = "/home/aesc/Pictures/Wallpapers/__morgan_le_fay_fate_and_1_more_drawn_by_mochi_upamo__5a0064b23658cf009024bdb8bb13c707.jpg"
+    path = "/home/aesc/Pictures/Wallpapers/snowy-map.png"
 
     [wallpaper.last]
-    path = "/home/aesc/Pictures/Wallpapers/__morgan_le_fay_fate_and_1_more_drawn_by_mochi_upamo__5a0064b23658cf009024bdb8bb13c707.jpg"
+    path = "/home/aesc/Pictures/Wallpapers/snowy-map.png"
 
     [wallpaper.monitors.HDMI-A-1]
-    path = "/home/aesc/Pictures/Wallpapers/wallpaperflare.com_wallpaper.jpg"
+    path = "/home/aesc/Pictures/Wallpapers/snowy-map.png"
 
     [wallpaper.monitors.eDP-1]
-    path = "/home/aesc/Pictures/Wallpapers/__morgan_le_fay_fate_and_1_more_drawn_by_mochi_upamo__5a0064b23658cf009024bdb8bb13c707.jpg"
+    path = "/home/aesc/Pictures/Wallpapers/snowy-map.png"
 
     [[wallpaper.favorite]]
     palette_source = "wallpaper"
     path = "/home/aesc/Pictures/Wallpapers/120523661_p0.jpg"
     theme_mode = "dark"
     wallpaper_scheme = "m3-fruit-salad"
-
-    [[wallpaper.favorite]]
-    builtin_palette = "Gruvbox"
-    palette_source = "builtin"
-    path = "/home/aesc/Pictures/Wallpapers/wallpaperflare.com_wallpaper.jpg"
-    theme_mode = "dark"
 
 [widget.network]
 show_label = false

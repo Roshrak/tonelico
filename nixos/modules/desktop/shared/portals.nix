@@ -15,7 +15,6 @@
         pkgs.xdg-desktop-portal-hyprland
         inputs.umbriel.packages.${pkgs.stdenv.hostPlatform.system}.xdg-desktop-portal-umbriel
         pkgs.kdePackages.xdg-desktop-portal-kde
-        pkgs.kdePackages.kwallet
         pkgs.gnome-keyring
       ];
 
@@ -73,7 +72,7 @@
 
         kde = {
           default = [ "kde" ];
-          "org.freedesktop.impl.portal.Secret" = "kwallet";
+          "org.freedesktop.impl.portal.Secret" = "gnome-keyring";
         };
 
       };

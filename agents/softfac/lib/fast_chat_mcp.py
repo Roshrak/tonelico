@@ -42,46 +42,32 @@ def _load_local_secret(env_var: str, env_file: str, file_key: str) -> str:
 
 FAST_ENDPOINTS = [
     {
-        "name": "aistudio-hydrogen-high",
-        "url": "http://127.0.0.1:2048/v1/chat/completions",
-        "model": "gemini-4-hydrogen-high",
-        "api_key": _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY"),
-        "extra": {},
-    },
-    {
-        "name": "antigravity-hydrogen-high",
-        "url": "http://127.0.0.1:8045/v1/chat/completions",
-        "model": "gemini-4-hydrogen-high",
-        "api_key": _load_local_secret("AGY_ROTATOR_API_KEY", ".antigravity_tools/gui_config.json", "api_key"),
-        "extra": {},
+        "name": "aistudio-hydrogen-medium",
+        "url": "https://aistudio.hh18.dpdns.org/v1/chat/completions",
+        "model": "gemini-4-hydrogen-medium",
+        "api_key": _load_local_secret("AISTUDIO2API_API_KEY", ".hermes/.env", "AISTUDIO2API_API_KEY"),
+        "extra": {"stream": True},
     },
     {
         "name": "aistudio-neon-high",
-        "url": "http://127.0.0.1:2048/v1/chat/completions",
+        "url": "https://aistudio.hh18.dpdns.org/v1/chat/completions",
         "model": "gemini-4-neon-high",
-        "api_key": _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY"),
-        "extra": {},
+        "api_key": _load_local_secret("AISTUDIO2API_API_KEY", ".hermes/.env", "AISTUDIO2API_API_KEY"),
+        "extra": {"stream": True},
     },
     {
-        "name": "antigravity-neon-high",
-        "url": "http://127.0.0.1:8045/v1/chat/completions",
-        "model": "gemini-4-neon-high",
-        "api_key": _load_local_secret("AGY_ROTATOR_API_KEY", ".antigravity_tools/gui_config.json", "api_key"),
-        "extra": {},
+        "name": "aistudio-hydrogen-high",
+        "url": "https://aistudio.hh18.dpdns.org/v1/chat/completions",
+        "model": "gemini-4-hydrogen-high",
+        "api_key": _load_local_secret("AISTUDIO2API_API_KEY", ".hermes/.env", "AISTUDIO2API_API_KEY"),
+        "extra": {"stream": True},
     },
     {
-        "name": "aistudio-flash38-high",
-        "url": "http://127.0.0.1:2048/v1/chat/completions",
-        "model": "gemini-3.8-flash-high",
-        "api_key": _load_local_secret("AISTUDIO2API_API_KEY", "aistudio2api/.env", "PROXY_API_KEY"),
-        "extra": {},
-    },
-    {
-        "name": "antigravity-flash38-high",
-        "url": "http://127.0.0.1:8045/v1/chat/completions",
-        "model": "gemini-3.8-flash-high",
-        "api_key": _load_local_secret("AGY_ROTATOR_API_KEY", ".antigravity_tools/gui_config.json", "api_key"),
-        "extra": {},
+        "name": "gemini-web2api-8007",
+        "url": "http://127.0.0.1:8007/v1/chat/completions",
+        "model": "gemini-4-hydrogen-medium",
+        "api_key": _load_local_secret("GEMINI_WEB2API_API_KEY", ".hermes/.env", "GEMINI_WEB2API_API_KEY"),
+        "extra": {"stream": True},
     },
 ]
 
@@ -350,7 +336,7 @@ class FastChatMcpServer:
                 "temperature": 0.2,
                 **ep["extra"],
             }
-            headers = {"Content-Type": "application/json"}
+            headers = {"Content-Type": "application/json", "User-Agent": "curl/8.0"}
             if ep["api_key"] and ep["api_key"] != "not-needed":
                 headers["Authorization"] = f"Bearer {ep['api_key']}"
             req = urllib.request.Request(
@@ -359,24 +345,42 @@ class FastChatMcpServer:
                 headers=headers,
             )
             try:
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                if raw_body.lstrip().startswith("data:") or "\ndata:" in raw_body:
+                    chunks = []
+                    for ln in raw_body.splitlines():
+                        if not ln.startswith("data:"):
+                            continue
+                        b = ln[5:].strip()
+                        if not b or b == "[DONE]":
+                            continue
+                        try:
+                            j = json.loads(b)
+                            delta = (j.get("choices") or [{}])[0].get("delta") or {}
+                            if delta.get("content"):
+                                chunks.append(str(delta["content"]))
+                        except Exception:
+                            continue
+                    raw = "".join(chunks).strip()
+                else:
+                    data = json.loads(raw_body)
                     raw = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-                    if raw and "no longer available" not in raw.lower():
-                        clean_reply = humanize_text(raw)
-                        dt = round((time.monotonic() - ep_t0) * 1000, 1)
-                        self.latencies_ms.append(dt)
-                        if use_cache:
-                            self.cache[cache_key] = clean_reply
-                            if len(self.cache) > 256:
-                                self.cache.popitem(last=False)
-                        return {
-                            "reply": clean_reply,
-                            "source": ep["name"],
-                            "model": ep["model"],
-                            "latency_ms": dt,
-                            "cached": False,
-                        }
+                if raw and "no longer available" not in raw.lower():
+                    clean_reply = humanize_text(raw)
+                    dt = round((time.monotonic() - ep_t0) * 1000, 1)
+                    self.latencies_ms.append(dt)
+                    if use_cache:
+                        self.cache[cache_key] = clean_reply
+                        if len(self.cache) > 256:
+                            self.cache.popitem(last=False)
+                    return {
+                        "reply": clean_reply,
+                        "source": ep["name"],
+                        "model": ep["model"],
+                        "latency_ms": dt,
+                        "cached": False,
+                    }
             except Exception as e:
                 errors.append(f"{ep['name']}: {e}")
 
@@ -405,16 +409,34 @@ class FastChatMcpServer:
                         "max_tokens": 60,
                         **ep["extra"],
                     }
-                    headers = {"Content-Type": "application/json"}
+                    headers = {"Content-Type": "application/json", "User-Agent": "curl/8.0"}
                     if ep["api_key"] and ep["api_key"] != "not-needed":
                         headers["Authorization"] = f"Bearer {ep['api_key']}"
                     req = urllib.request.Request(ep["url"], data=json.dumps(payload).encode("utf-8"), headers=headers)
                     try:
-                        with urllib.request.urlopen(req, timeout=6) as resp:
-                            data = json.loads(resp.read().decode("utf-8"))
+                        with urllib.request.urlopen(req, timeout=15) as resp:
+                            raw_body = resp.read().decode("utf-8", errors="replace")
+                        if raw_body.lstrip().startswith("data:") or "\ndata:" in raw_body:
+                            chunks = []
+                            for ln in raw_body.splitlines():
+                                if not ln.startswith("data:"):
+                                    continue
+                                b = ln[5:].strip()
+                                if not b or b == "[DONE]":
+                                    continue
+                                try:
+                                    j = json.loads(b)
+                                    delta = (j.get("choices") or [{}])[0].get("delta") or {}
+                                    if delta.get("content"):
+                                        chunks.append(str(delta["content"]))
+                                except Exception:
+                                    continue
+                            reply = "".join(chunks).strip()
+                        else:
+                            data = json.loads(raw_body)
                             reply = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-                            dt = round((time.monotonic() - t0) * 1000, 1)
-                            results.append({"endpoint": ep["name"], "model": ep["model"], "latency_ms": dt, "ok": bool(reply), "reply": reply})
+                        dt = round((time.monotonic() - t0) * 1000, 1)
+                        results.append({"endpoint": ep["name"], "model": ep["model"], "latency_ms": dt, "ok": bool(reply), "reply": reply})
                     except Exception as e:
                         dt = round((time.monotonic() - t0) * 1000, 1)
                         results.append({"endpoint": ep["name"], "model": ep["model"], "latency_ms": dt, "ok": False, "error": str(e)})
@@ -450,7 +472,7 @@ class FastChatMcpServer:
                 return _ok({
                     "tier": "fast_llm",
                     "target_latency_ms": 950,
-                    "recommended_model": "gemini-4-argon / gemini-3.8-flash-high",
+                    "recommended_model": "gemini-4-neon-xhigh / gemini-4-hydrogen-xhigh",
                     "needs_tools": False,
                     "platform": platform,
                 })

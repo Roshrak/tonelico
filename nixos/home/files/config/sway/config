@@ -81,6 +81,7 @@ bindsym $mod+Escape exec noctalia msg session lock
 bindsym $mod+Shift+e exec noctalia msg panel-toggle session
 bindsym Print exec noctalia msg screenshot-region
 bindsym $mod+v exec noctalia msg panel-toggle clipboard
+bindsym $mod+p exec display-mode-menu
 bindsym Mod1+Tab exec noctalia msg window-switcher
 bindsym $mod+o exec noctalia msg window-switcher
 bindsym --whole-window $mod+Shift+button2 exec noctalia msg window-switcher

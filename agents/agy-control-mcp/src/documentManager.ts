@@ -6,7 +6,7 @@ import { loadConfig, type ControlConfig } from "./config.js";
 import { chunkParsedDocument, DOCUMENT_PARSER_VERSION, IMAGE_OCR_EXTENSIONS, LOCATOR_SCHEMA_VERSION, parseDocument, SUPPORTED_DOCUMENT_EXTENSIONS } from "./documentParser.js";
 import type { DataPolicy, DocumentProfile, DocumentRole, DocumentRunState, EvidenceBundleV1, EvidenceItem, ParsedElement, ScopeContract, ScopeSelector, SourceAuthority, SourceLocator } from "./documentTypes.js";
 import { discoverModels, type ModelInfo } from "./modelCatalog.js";
-import { documentAutoTier, MODEL_ROUTING_POLICY_VERSION, routingDecision, selectModel, TIER_CANDIDATES, type ModelSelection } from "./modelPolicy.js";
+import { candidateChainForClient, documentAutoTier, MODEL_ROUTING_POLICY_VERSION, routingDecision, selectModel, tierCandidatesForClient, type ModelSelection } from "./modelPolicy.js";
 import { execCommand } from "./processUtils.js";
 import { AgyRunner, type AgyRunnerLike } from "./runner.js";
 import { EMBEDDING_DIMENSIONS, EMBEDDING_REVISION, EmbeddingEngine } from "./embeddingEngine.js";
@@ -35,7 +35,7 @@ const ROLES: DocumentRole[] = ["ocr-cleanup", "transcript-cleanup", "locator-map
 const FORBIDDEN_ROLES = ["final-answer", "diagnosis", "prescribing", "grading", "mastery"];
 const RETRIEVAL_VERSION = "fts5-structured-v2";
 const WORKER_SCHEMA_VERSION = "document-worker-v2";
-const ROUTING_POLICY_VERSION = "document-routing-v3";
+const ROUTING_POLICY_VERSION = `document-${MODEL_ROUTING_POLICY_VERSION}`;
 const CHUNKING_VERSION = "structured-chunks-v2";
 const DATABASE_USER_VERSION = 3;
 
@@ -243,6 +243,7 @@ export class DocumentManager {
   }>();
   private shuttingDown = false;
   private modelCatalog: ModelInfo[] | undefined;
+  private readonly cooldowns = new Map<string, number>();
 
   constructor(options: DocumentManagerOptions = {}) {
     this.config = options.config || loadConfig();
@@ -1207,13 +1208,14 @@ export class DocumentManager {
   private async selectTierModel(tier: "fast" | "reasoning" | "expert", startIndex = 0, fallbackReason?: ModelSelection["fallback_reason"]): Promise<ModelSelection> {
     if (this.modelResolver) {
       const model = await this.modelResolver(tier);
-      return { model, candidate_index: startIndex, fallback_used: startIndex > 0, fallback_reason: startIndex > 0 ? fallbackReason : undefined, candidate_chain: [...TIER_CANDIDATES[tier]] };
+      return { model, candidate_index: startIndex, fallback_used: startIndex > 0, fallback_reason: startIndex > 0 ? fallbackReason : undefined, candidate_chain: candidateChainForClient(this.config.client, tier) };
     }
     this.modelCatalog ||= await discoverModels(this.config.agyCommand, this.config.modelIds);
     if (!this.modelCatalog.length) throw new Error("AGY model discovery failed; no model will be guessed.");
-    const available = new Set(this.modelCatalog.map((model) => model.id));
-    const selected = selectModel(tier, available, startIndex, fallbackReason);
-    if (!selected) throw new Error(`No policy-approved model is available for tier ${tier}`);
+    const catalogIds = this.modelCatalog.map((model) => model.id);
+    const available = new Set(catalogIds.filter((model) => Date.now() >= (this.cooldowns.get(model) || 0)));
+    const selected = selectModel(tier, available, startIndex, fallbackReason, this.config.client, catalogIds);
+    if (!selected) throw new Error(`No policy-approved model is available for client ${this.config.client} tier ${tier}`);
     return selected;
   }
 
@@ -1261,7 +1263,7 @@ export class DocumentManager {
       kind: "document", run_id: runId, title: input.title.trim(), state: "queued", collection_id: input.collection_id,
       scope_id: input.scope_id, scope_sha256: scope.scope_sha256, role: input.role as DocumentRole,
       scope_source_hashes: scope.source_hashes,
-      requested_tier: input.tier || "auto", resolved_tier: tier, routing_decision: routingDecision(selected.profile, selected.reason_codes, input.tier || "auto", tier), model_attempts: [], data_policy: input.data_policy || "standard",
+      requested_tier: input.tier || "auto", resolved_tier: tier, routing_decision: routingDecision(selected.profile, selected.reason_codes, input.tier || "auto", tier, this.config.client, this.modelCatalog?.map((model) => model.id)), model_attempts: [], data_policy: input.data_policy || "standard",
       external_processing: true, evidence_tokens: bundle.estimated_tokens, evidence_item_count: bundle.items.length,
       evidence_sha256: sha256(canonicalJson(bundle.items)),
       evidence_bundle_id: bundle.bundle_id,
@@ -1422,6 +1424,13 @@ export class DocumentManager {
       let attemptNumber = 0;
       let validated: ReturnType<DocumentManager["validateWorkerOutput"]> | undefined;
       let selection = await this.selectTierModel(firstTier);
+      if (metadata.routing_decision) {
+        metadata.routing_decision = {
+          ...metadata.routing_decision,
+          client: this.config.client,
+          candidate_chain: selection.candidate_chain,
+        };
+      }
       const requestKey = this.workerRequestKey(scope, rawInput, bundle, selection.model);
       const buildWorkerSchema = () => ({
         type: "object", additionalProperties: false,
@@ -1490,9 +1499,18 @@ export class DocumentManager {
       let nextStartIndex = selection.candidate_index;
       let nextFallbackReason: ModelSelection["fallback_reason"] | undefined = selection.fallback_reason;
       let nextTrigger: ModelAttempt["trigger"] = selection.fallback_reason || "primary";
-      while (attemptNumber < 2) {
+      let nonAvailabilityAttempts = 0;
+      const maxSteps = selection.candidate_chain.length + 2;
+      while (attemptNumber < maxSteps) {
         attemptNumber += 1;
         if (attemptNumber > 1) selection = await this.selectTierModel(tier, nextStartIndex, nextFallbackReason);
+        if (metadata.routing_decision) {
+          metadata.routing_decision = {
+            ...metadata.routing_decision,
+            client: this.config.client,
+            candidate_chain: selection.candidate_chain,
+          };
+        }
         const model = selection.model;
         metadata.resolved_tier = tier;
         metadata.selected_model = model;
@@ -1549,24 +1567,35 @@ export class DocumentManager {
             .run(this.workerRequestKey(scope, rawInput, bundle, model), JSON.stringify(validated.output), model, new Date().toISOString(), tier, WORKER_SCHEMA_VERSION, ROUTING_POLICY_VERSION);
           break;
         }
+        const isTimeout = outcome.state === "timeout" || outcome.failureReason === "timeout";
+        if (outcome.failureReason === "quota_exhausted") this.cooldowns.set(model, Date.now() + 5 * 60 * 1000);
+        else if (isTimeout) this.cooldowns.set(model, Date.now() + 2 * 60 * 1000);
         const detail = `${outcome.errorMessage || ""}\n${outcome.response || ""}`;
-        const availabilityFailure = outcome.failureReason === "quota_exhausted" || /invalid model selection|not recognized as a known model|unknown model/i.test(detail);
-        const transient = outcome.failureReason === "spawn_failed" || outcome.failureReason === "timeout";
-        if (attemptNumber === 1 && availabilityFailure && selection.candidate_index + 1 < TIER_CANDIDATES[tier].length) {
+        const availabilityFailure = outcome.failureReason === "quota_exhausted" || isTimeout || /invalid model selection|not recognized as a known model|unknown model/i.test(detail);
+        const transient = outcome.failureReason === "spawn_failed";
+        if (availabilityFailure && selection.candidate_index + 1 < selection.candidate_chain.length) {
           nextStartIndex = selection.candidate_index + 1;
-          nextFallbackReason = outcome.failureReason === "quota_exhausted" ? "quota_fallback" : "model_selection_fallback";
+          nextFallbackReason = outcome.failureReason === "quota_exhausted" ? "quota_fallback" : isTimeout ? "timeout_fallback" : "model_selection_fallback";
           nextTrigger = nextFallbackReason;
-        } else if (attemptNumber === 1 && transient) {
+          continue;
+        }
+        if (nonAvailabilityAttempts === 0 && transient) {
+          nonAvailabilityAttempts += 1;
           nextStartIndex = selection.candidate_index;
           nextFallbackReason = undefined;
           nextTrigger = "transient_retry";
-        } else if (attemptNumber === 1) {
+          continue;
+        }
+        if (nonAvailabilityAttempts === 0 && !availabilityFailure) {
+          nonAvailabilityAttempts += 1;
           tier = tier === "fast" ? "reasoning" : "expert";
           nextStartIndex = 0;
           nextFallbackReason = undefined;
           nextTrigger = "contract_escalation";
+          continue;
         }
-        if (attemptNumber === 2) metadata.state = validated.output.status === "partial" ? "partial" : "failed";
+        metadata.state = validated.output.status === "partial" ? "partial" : "failed";
+        break;
       }
       metadata.gates = this.documentGates(metadata, validated);
       if (metadata.state === "running") metadata.state = "ready_for_commander";
@@ -1864,7 +1893,7 @@ export class DocumentManager {
         chunking_version: CHUNKING_VERSION, retrieval_version: RETRIEVAL_VERSION, locator_schema_version: LOCATOR_SCHEMA_VERSION,
         supported_extensions: [...new Set([...SUPPORTED_DOCUMENT_EXTENSIONS, ...TRANSCRIPTION_EXTENSIONS])].sort(),
         embedding_enabled: this.embedding.availability().enabled, embedding: this.embedding.availability(),
-        model_routing_policy: { version: MODEL_ROUTING_POLICY_VERSION, tiers: TIER_CANDIDATES },
+        model_routing_policy: { version: MODEL_ROUTING_POLICY_VERSION, client: this.config.client, tiers: tierCandidatesForClient(this.config.client, this.modelCatalog?.map((model) => model.id) || (this.config.modelIds.length ? this.config.modelIds : undefined)) },
       },
       transcription_sidecar: mediaAvailability,
       ocr: {

@@ -1,0 +1,50 @@
+{
+  "holographic": {
+    "catalog": {
+      "name": "holographic",
+      "pin": "e4b7552a19f524d57db4ed54a38cbf9009f22f03",
+      "repo": "https://github.com/itpartypattaya/hermes-plugin-holographic",
+      "sha": "e4b7552a19f524d57db4ed54a38cbf9009f22f03",
+      "tier": "community"
+    },
+    "pinned": true,
+    "revision": "e4b7552a19f524d57db4ed54a38cbf9009f22f03",
+    "source": "https://github.com/itpartypattaya/hermes-plugin-holographic"
+  },
+  "homeassistant": {
+    "catalog": {
+      "name": "homeassistant",
+      "pin": "610da681bc9d1ce86b7ce600ace33d3e614d09c9",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "610da681bc9d1ce86b7ce600ace33d3e614d09c9",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "610da681bc9d1ce86b7ce600ace33d3e614d09c9",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#homeassistant"
+  },
+  "spotify": {
+    "catalog": {
+      "name": "spotify",
+      "pin": "610da681bc9d1ce86b7ce600ace33d3e614d09c9",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "610da681bc9d1ce86b7ce600ace33d3e614d09c9",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "610da681bc9d1ce86b7ce600ace33d3e614d09c9",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#spotify"
+  },
+  "yuanbao": {
+    "catalog": {
+      "name": "yuanbao",
+      "pin": "f9fd3a3f3990369e7a8b01eccc7fd2eba9f10bc7",
+      "repo": "https://github.com/NousResearch/hermes-labs-plugins",
+      "sha": "f9fd3a3f3990369e7a8b01eccc7fd2eba9f10bc7",
+      "tier": "community"
+    },
+    "pinned": true,
+    "revision": "f9fd3a3f3990369e7a8b01eccc7fd2eba9f10bc7",
+    "source": "https://github.com/NousResearch/hermes-labs-plugins#yuanbao"
+  }
+}

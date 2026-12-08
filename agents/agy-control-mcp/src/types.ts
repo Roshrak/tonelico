@@ -6,6 +6,7 @@ export type RoutingProfile = "workhorse" | "deep_reasoning" | "high_risk_debug";
 
 export interface RoutingDecision {
   policy_version: string;
+  client?: string;
   profile: RoutingProfile;
   reason_codes: string[];
   requested_tier: ModelTier;
@@ -16,7 +17,7 @@ export interface RoutingDecision {
 export interface ModelAttempt {
   tier: ResolvedTier;
   model: string;
-  trigger: "primary" | "primary_unavailable" | "quota_fallback" | "model_selection_fallback" | "contract_escalation" | "transient_retry";
+  trigger: "primary" | "primary_unavailable" | "quota_fallback" | "timeout_fallback" | "model_selection_fallback" | "contract_escalation" | "transient_retry";
   outcome: string;
   usage?: TokenUsage;
   error?: string;

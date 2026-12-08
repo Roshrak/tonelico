@@ -5,6 +5,20 @@
     let
       userChromeCss = ../../../home/files/config/librewolf/userChrome.css;
       userContentCss = ../../../home/files/config/librewolf/userContent.css;
+      chromiumFlags = [
+        "--password-store=gnome-libsecret"
+        "--ozone-platform=wayland"
+        "--enable-gpu-rasterization"
+        "--enable-zero-copy"
+        "--disable-breakpad"
+        "--disable-crash-reporter"
+        "--disable-domain-reliability"
+        "--disable-pings"
+        "--no-default-browser-check"
+        "--no-first-run"
+        "--enable-features=VaapiVideoDecoder,VaapiIgnoreDriverChecks,HighEfficiencyModeAvailable,CanvasOopRasterization"
+        "--disable-features=OptimizationHints,OptimizationGuideModelDownloading,OptimizationTargetPrediction,OptimizationHintsFetching,MediaRouter,DialMediaRouteProvider,PrivacySandboxSettings4,AutofillServerCommunication,InterestFeedContentSuggestions"
+      ];
       fppOverrides = "+AllTargets,-CSSPrefersColorScheme,-JSDateTimeUTC,-FrameRate,-WindowDevicePixelRatio,-CanvasRandomization,-EfficientCanvasRandomization,-CanvasImageExtractionPrompt,-CanvasExtractionFromThirdPartiesIsBlocked,-CanvasExtractionBeforeUserInputIsBlocked,-WebGLRandomization,-WebGLRenderCapability";
       fppGranularOverrides = builtins.toJSON [
         {
@@ -46,6 +60,10 @@
       '';
     in
     {
+      home.packages = [
+        (pkgs.chromium.override { commandLineArgs = chromiumFlags; })
+      ];
+
       xdg.configFile."librewolf/userChrome.css".source = userChromeCss;
       xdg.configFile."librewolf/userContent.css".source = userContentCss;
 

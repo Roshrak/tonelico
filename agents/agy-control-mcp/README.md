@@ -28,6 +28,22 @@ Each client has its own state root, so one client never recovers another's workf
 share the capacity locks in `~/.local/state/agy-control-mcp/locks`, because they drive the same AGY
 backend.
 
+## Model routing (`model-routing-v11`)
+
+Automatic model selection is per client and restricted to Antigravity pool models only — `aistudio--*`
+IDs are never selected automatically. Tiers (`fast`, `reasoning`, `expert`) keep their own token
+budgets and concurrency limits while sharing the client's candidate chain across implementation runs
+(`RunManager`), workflow read-only tasks (`TaskOrchestrator`), and document clerks (`DocumentManager`):
+
+| Client | Candidate chain (all tiers) |
+|---|---|
+| `claude` | `gemini-4-neon-xhigh` → `gemini-4-hydrogen-xhigh` |
+| `hermes` | Highest-version `claude-opus-*-high` in the live Antigravity catalog (currently `claude-opus-5-5-high`) → `claude-opus-4-6-thinking` (no Sonnet step) |
+| All other clients (`codex`, `opencode`, `default`, …) | `claude-opus-5-5-high` → `claude-opus-4-6-thinking` |
+
+If all of a client's allowed models are unavailable or exhausted, the task stops without falling back
+to another family, Sonnet, or any `aistudio--*` model.
+
 ## Environment
 
 | Variable | Default | Purpose |
@@ -36,6 +52,8 @@ backend.
 | `AGY_CONTROL_ROOT` | per client (above) | Override the persisted state root |
 | `AGY_CONTROL_LOCK_ROOT` | shared `locks` dir | Override the shared capacity lock root |
 | `AGY_CONTROL_LIVE` | `1` (launcher) | Run against the real `agy` binary |
+| `AGY_CONTROL_IDLE_TIMEOUT` | `600` (launcher & runner) | Silent-response limit in seconds for long xhigh thinking; bounded by the overall job timeout (`AGY_CONTROL_TIMEOUT`, default `900`) |
+| `AGY_RESPONSE_TIMEOUT` | `600` (launcher & runner) | Silent-response limit in seconds propagated to the `agy` wrapper |
 | `AGY_BIN` | `agy` on `PATH` | Path to the `agy` executable |
 | `PHOWHISPER_APP_HOME` | unset | Enables audio/video transcription when set to an installed `phowhisper_app` |
 

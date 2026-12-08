@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+NIX_LD_LIB="${NIX_LD_LIBRARY_PATH:-/run/current-system/sw/share/nix-ld/lib}"
+if [ -d "$NIX_LD_LIB" ]; then
+    export LD_LIBRARY_PATH="${NIX_LD_LIB}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
+VNOCR="${HOME}/.local/share/vnbook-ocr/venv/bin/vnocr"
+CONFIG="${VNBOOK_OCR_CONFIG:-${HOME}/.config/vnbook-ocr/config.toml}"
+
+usage() {
+    cat <<'EOF'
+Usage: vnocr-scan <pdf-or-dir> [out-dir] [extra vnocr run options...]
+       vnocr-scan <pdf-or-dir> --out <dir> [extra vnocr run options...]
+
+Runs vnbook-ocr with ~/.config/vnbook-ocr/config.toml and exits when done.
+EOF
+}
+
+if [ $# -lt 1 ]; then
+    usage >&2
+    exit 2
+fi
+
+case "$1" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+esac
+
+PDF="$1"
+shift
+
+OUT=""
+HAS_OUT_FLAG=0
+if [ $# -ge 1 ] && [[ "$1" != -* ]]; then
+    OUT="$1"
+    shift
+else
+    for arg in "$@"; do
+        case "$arg" in
+            --out|--out=*)
+                HAS_OUT_FLAG=1
+                break
+                ;;
+        esac
+    done
+fi
+
+if [ -n "$OUT" ]; then
+    exec "$VNOCR" run "$PDF" --config "$CONFIG" --out "$OUT" "$@"
+elif [ "$HAS_OUT_FLAG" -eq 1 ]; then
+    exec "$VNOCR" run "$PDF" --config "$CONFIG" "$@"
+else
+    exec "$VNOCR" run "$PDF" --config "$CONFIG" --out "./out" "$@"
+fi

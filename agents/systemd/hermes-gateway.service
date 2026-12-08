@@ -6,13 +6,18 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=@HERMES_ENV@/bin/python -m hermes_cli.main gateway run
+ExecStart="@HERMES_ENV@/bin/python3.14" "-I" "-c" "import os, sys, runpy; os.environ.pop('PYTHONHOME', None); os.environ.pop('PYTHONPATH', None); os.environ.pop('VIRTUAL_ENV', None); sys.path.insert(0, '@HERMES_PKG@/lib/python3.14/site-packages'); os.environ['HERMES_HOME'] = os.environ.get('HERMES_HOME') or '/home/aesc/.hermes'; import hermes_bootstrap; runpy.run_module('hermes_cli.main', run_name='__main__', alter_sys=True)" "gateway" "run"
 WorkingDirectory=/home/aesc/.hermes
 Environment="LD_LIBRARY_PATH=/usr/lib/mesa-diverted/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu/mesa:/usr/lib/x86_64-linux-gnu/dri:/usr/lib/x86_64-linux-gnu/gallium-pipe"
-Environment="PATH=@HERMES_ENV@/bin:/run/current-system/sw/bin:/home/aesc/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-Environment="VIRTUAL_ENV=@HERMES_ENV@"
+Environment="PATH=/home/aesc/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 Environment="HERMES_HOME=/home/aesc/.hermes"
 Environment="HERMES_SUPERVISED_CHILD=1"
+Environment="HERMES_BUNDLED_PLUGINS=@HERMES_PKG@/share/hermes-agent/plugins"
+Environment="HERMES_BUNDLED_SKILLS=@HERMES_PKG@/share/hermes-agent/skills"
+Environment="HERMES_BUNDLED_LOCALES=@HERMES_PKG@/share/hermes-agent/locales"
+Environment="HERMES_OPTIONAL_SKILLS=@HERMES_PKG@/share/hermes-agent/optional-skills"
+Environment="HERMES_TUI_DIR=@HERMES_PKG@/ui-tui"
 Restart=always
 RestartSec=5
 RestartForceExitStatus=75
@@ -21,8 +26,8 @@ RestartPreventExitStatus=78
 KillMode=mixed
 KillSignal=SIGTERM
 ExecReload=/bin/kill -USR1 $MAINPID
-ExecStop=-@HERMES_ENV@/bin/python -m gateway.systemd_stop_mark
-ExecStopPost=-@HERMES_ENV@/bin/python -m gateway.cgroup_cleanup
+ExecStop=-"@HERMES_ENV@/bin/python3.14" "-I" "-c" "import os, sys, runpy; os.environ.pop('PYTHONHOME', None); os.environ.pop('PYTHONPATH', None); os.environ.pop('VIRTUAL_ENV', None); sys.path.insert(0, '@HERMES_PKG@/lib/python3.14/site-packages'); os.environ['HERMES_HOME'] = os.environ.get('HERMES_HOME') or '/home/aesc/.hermes'; import hermes_bootstrap; runpy.run_module('gateway.systemd_stop_mark', run_name='__main__', alter_sys=True)"
+ExecStopPost=-"@HERMES_ENV@/bin/python3.14" "-I" "-c" "import os, sys, runpy; os.environ.pop('PYTHONHOME', None); os.environ.pop('PYTHONPATH', None); os.environ.pop('VIRTUAL_ENV', None); sys.path.insert(0, '@HERMES_PKG@/lib/python3.14/site-packages'); os.environ['HERMES_HOME'] = os.environ.get('HERMES_HOME') or '/home/aesc/.hermes'; import hermes_bootstrap; runpy.run_module('gateway.cgroup_cleanup', run_name='__main__', alter_sys=True)"
 TimeoutStopSec=70
 StandardOutput=journal
 StandardError=journal

@@ -14,6 +14,7 @@ test("repository guidance and routing skill require automatic AGY only for eligi
   assert.match(skill, /tiny edit/i);
   assert.match(skill, /clinical|mastery/i);
   assert.match(skill, /Do not wrap AGY in a native Codex subagent/i);
+  assert.match(skill, /gemini-4-hydrogen-high/);
   assert.match(skill, /gemini-3\.8-flash-high/);
   const studySkill = await fs.readFile(path.resolve(".agents", "skills", "study-herd", "SKILL.md"), "utf8");
   assert.match(studySkill, /Do not load this skill for generic software implementation/i);

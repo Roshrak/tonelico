@@ -37,5 +37,11 @@ test("MCP server negotiates through the SDK and exposes implement-only tools", a
   for (const name of ["agy_capabilities", "agy_workflow_start", "agy_workflow_wait", "agy_workflow_status", "agy_workflow_report", "agy_workflow_add_tasks", "agy_workflow_reprioritize", "agy_workflow_cancel", "agy_workflow_cancel_task", "agy_workflow_retry_task"]) {
     assert.ok(toolList.result.tools.some((tool: any) => tool.name === name), `${name} is missing`);
   }
+  const workflowStart = toolList.result.tools.find((tool: any) => tool.name === "agy_workflow_start");
+  const workflowAdd = toolList.result.tools.find((tool: any) => tool.name === "agy_workflow_add_tasks");
+  assert.equal(workflowStart.inputSchema.properties.tasks.maxItems, 128);
+  assert.equal(workflowStart.inputSchema.properties.max_parallel.maximum, 16);
+  assert.equal(workflowStart.inputSchema.properties.max_depth.maximum, 8);
+  assert.equal(workflowAdd.inputSchema.properties.tasks.maxItems, 128);
   await transport.close();
 });

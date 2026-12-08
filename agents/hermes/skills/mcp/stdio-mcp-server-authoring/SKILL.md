@@ -36,8 +36,8 @@ Start from `templates/stdlib_mcp_server.py` and place the executable script in `
    - `initialize`: Return `protocolVersion: "2024-11-05"`, `capabilities: {"tools": {}}`, and `serverInfo: {"name": ..., "version": ...}`.
    - `notifications/initialized` (or any method without `"id"`): Return `None` (emit no response line for notifications).
    - `ping`: Return `{}`.
-   - `tools/list`: Return `{"tools": TOOLS}` where each entry has `name`, `description`, and a JSON Schema `inputSchema`.
-   - `tools/call`: Extract `params["name"]` and `params.get("arguments", {})`, execute the tool handler, and return `{"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}`.
+   - `tools/list`: Return `{"tools": TOOLS}` where each entry has `name`, `description`, and a JSON Schema `inputSchema`. Keep `len(f"mcp__{server_slug.replace('-', '_')}__{tool_name}") <= 64` — `tools.mcp_tool_discovery.discover_mcp_tools()` truncates any combined MCP tool identifier over 64 characters and appends a hash suffix to satisfy provider limits.
+   - `tools/call`: Extract `params["name"]` and `params.get("arguments", {})`, execute the tool handler, and return `{"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}`. In HTTP helpers that return `resp.geturl()` or request URLs, redact path-embedded tokens (e.g., `re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot[REDACTED]", url)` for Telegram Bot API URLs) before serializing the response.
 3. Never print debug logs to `stdout` inside a stdio MCP server or subprocess — `stdout` carries the JSON-RPC wire protocol. Route any diagnostic logging to `sys.stderr` and always pass `capture_output=True` to `subprocess.run`.
 
 ### 2. Validate Syntax and Exercise Tool Handlers Directly
@@ -64,7 +64,7 @@ yes | hermes mcp add <server-slug> \
   --args /home/aesc/.local/lib/<server_name>.py
 ```
 
-### 4. Verify Handshake and Tool Discovery
+### 4. Verify Handshake, Tool Discovery, and Lazy Schema Cache Refresh
 
 Run `hermes mcp test` and `hermes mcp list` to confirm the server starts cleanly, completes the MCP handshake, and is enabled in `/home/aesc/.hermes/config.yaml`:
 
@@ -72,6 +72,19 @@ Run `hermes mcp test` and `hermes mcp list` to confirm the server starts cleanly
 hermes mcp test <server-slug>
 hermes mcp list
 ```
+
+When renaming tools or updating schemas inside an existing `lazy: true` MCP server script without changing its `command`/`args` in `config.yaml`, `discover_mcp_tools()` reads stale entries from the on-disk schema cache because `config_fingerprint(cfg)` is unchanged. Unlink `tools.mcp_schema_cache._cache_path()` and re-run discovery to refresh the cache:
+
+```bash
+/nix/store/*-hermes-agent-env/bin/python3 -c "
+import tools.mcp_schema_cache as msc, tools.mcp_tool_discovery as mtd
+p = msc._cache_path()
+if p.exists(): p.unlink()
+print('Cached MCP tools:', len(mtd.discover_mcp_tools()))
+"
+```
+
+When bulk-generating or updating `SKILL.md` files on disk via a Python script rather than `skill_manage`, invalidate the skills prompt snapshot via `agent.prompt_builder.clear_skills_system_prompt_cache()` and `tools.skills_tool._SKILLS_CACHE.clear()` (`clear_skills_system_prompt_cache` lives in `agent.prompt_builder`, not `tools.skills_tool`).
 
 ### 5. Updating Hermes Config Keys (`hermes config set`)
 

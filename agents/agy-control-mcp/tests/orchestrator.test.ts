@@ -6,6 +6,7 @@ import test from "node:test";
 import { loadConfig } from "../src/config.js";
 import { CapacityWaitTimeout } from "../src/capacityController.js";
 import { TaskOrchestrator, type WorkflowExecutionContext, type WorkflowTaskExecutor, type WorkflowTaskResult } from "../src/orchestrator.js";
+import type { AgyOutcome, AgyRunnerLike, RunnerJob } from "../src/runner.js";
 import type { RunManager } from "../src/runManager.js";
 
 function delay(milliseconds: number, signal: AbortSignal): Promise<void> {
@@ -145,4 +146,146 @@ test("a task that never gets AGY capacity fails after a bounded number of waits"
   assert.equal(finished.state, "failed");
   assert.ok((executor.calls.get("saturated") || 0) <= 21, "capacity waits must be bounded");
   await orchestrator.shutdown();
+});
+
+test("orchestrator exposes raised default workflow limits and runs higher parallelism", async () => {
+  const envKeys = [
+    "AGY_CONTROL_GLOBAL_CONCURRENCY",
+    "AGY_CONTROL_MAX_WORKFLOW_TASKS",
+    "AGY_CONTROL_MAX_WORKFLOW_PARALLEL",
+    "AGY_CONTROL_MAX_WORKFLOW_DEPTH"
+  ] as const;
+  const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  for (const key of envKeys) delete process.env[key];
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-orchestrator-limits-"));
+  const executor = new FakeExecutor();
+  let orchestrator: TaskOrchestrator | undefined;
+  try {
+    const config = loadConfig({ root });
+    orchestrator = new TaskOrchestrator(managerStub(), { config, executor });
+    const capabilities = orchestrator.capabilities() as {
+      task_graph: { max_tasks: number; max_depth: number };
+      scheduling: { max_parallel: number; configured_global: number };
+    };
+    assert.equal(capabilities.task_graph.max_tasks, 128);
+    assert.equal(capabilities.task_graph.max_depth, 8);
+    assert.equal(capabilities.scheduling.max_parallel, 16);
+    assert.equal(capabilities.scheduling.configured_global, 12);
+    const tasks = Array.from({ length: 8 }, (_, index) => ({ task_id: `t${index}`, kind: "analysis" as const, title: `T${index}`, objective: `task ${index}` }));
+    const started = await orchestrator.start({ repo_root: root, title: "wide graph", tasks });
+    const finished = await orchestrator.wait(String(started.workflow_id), 10);
+    assert.equal(finished.state, "succeeded");
+    assert.ok(executor.peak >= 5, `expected higher parallel peak, got ${executor.peak}`);
+  } finally {
+    if (orchestrator) await orchestrator.shutdown();
+    await fs.rm(root, { recursive: true, force: true });
+    for (const key of envKeys) {
+      const value = previous[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("TaskOrchestrator read-only workers follow per-client model routing and fallbacks and stop when unavailable", async () => {
+  const sharedCatalog = [
+    "aistudio--gemini-4-neon-high",
+    "aistudio--gemini-4-hydrogen-high",
+    "aistudio--claude-opus-9-0-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-hydrogen-xhigh",
+    "claude-opus-5-5-high",
+    "claude-opus-6-0-high",
+    "claude-opus-4-6-thinking",
+    "claude-sonnet-4-6",
+  ];
+
+  function modelOf(job: RunnerJob): string {
+    const index = job.args.indexOf("--model");
+    return index >= 0 ? job.args[index + 1] : "";
+  }
+
+  function createReadOnlyRunner(failCount: number): AgyRunnerLike & { models: string[] } {
+    return {
+      models: [] as string[],
+      registerProcess(): void {},
+      async kill(): Promise<void> {},
+      async run(job: RunnerJob): Promise<AgyOutcome> {
+        const model = modelOf(job);
+        this.models.push(model);
+        if (this.models.length <= failCount) {
+          return { state: "failed", failureReason: "quota_exhausted", errorMessage: `quota exhausted on ${model}`, exitCode: 1, usage: { total_tokens: 1 } };
+        }
+        return {
+          state: "done",
+          exitCode: 0,
+          usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+          structuredOutput: { status: "done", summary: `ok via ${model}`, confidence: 0.9, recommended_next_steps: [] },
+        };
+      },
+    };
+  }
+
+  const cases: Array<{ client: string; tier: "fast" | "reasoning" | "expert"; expectedFallbackChain: string[] }> = [
+    { client: "claude", tier: "expert", expectedFallbackChain: ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"] },
+    { client: "hermes", tier: "fast", expectedFallbackChain: ["claude-opus-6-0-high", "claude-opus-4-6-thinking"] },
+    { client: "codex", tier: "reasoning", expectedFallbackChain: ["claude-opus-5-5-high", "claude-opus-4-6-thinking"] },
+  ];
+
+  for (const scenario of cases) {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), `agy-orch-${scenario.client}-`));
+    const runner = createReadOnlyRunner(1);
+    const config = loadConfig({ client: scenario.client, root, live: true, modelIds: sharedCatalog, concurrency: { fast: 1, reasoning: 1, expert: 1 }, globalConcurrency: 1 });
+    const orchestrator = new TaskOrchestrator(managerStub(), { config, runner });
+    try {
+      const capabilities = orchestrator.capabilities() as any;
+      assert.equal(capabilities.worker.model_policy.version, "model-routing-v11");
+      assert.equal(capabilities.worker.model_policy.client, scenario.client);
+      assert.deepEqual(capabilities.worker.model_policy.tiers[scenario.tier], scenario.expectedFallbackChain);
+
+      const started = await orchestrator.start({
+        repo_root: root,
+        title: `${scenario.client} fallback`,
+        tasks: [{ task_id: "t1", kind: "analysis", title: "Inspect", objective: "Inspect module", tier: scenario.tier }],
+      });
+      const finished = await orchestrator.wait(String(started.workflow_id), 10);
+      assert.equal(finished.state, "succeeded");
+      assert.deepEqual(runner.models, scenario.expectedFallbackChain);
+      assert.ok(!runner.models.some((model) => /aistudio--|sonnet/i.test(model)));
+      const report = await orchestrator.report(String(started.workflow_id)) as any;
+      assert.equal(report.task_results.t1.result.selected_model, scenario.expectedFallbackChain[1]);
+      assert.deepEqual(report.task_results.t1.result.model_attempts.map((a: any) => a.model), scenario.expectedFallbackChain);
+    } finally {
+      await orchestrator.shutdown();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+
+  // Unavailable allowed models stop immediately without retrying or touching disallowed/aistudio-- models
+  const unavailableRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-orch-unavailable-"));
+  const unavailableRunner = createReadOnlyRunner(0);
+  const unavailableConfig = loadConfig({
+    client: "hermes",
+    root: unavailableRoot,
+    live: true,
+    modelIds: ["aistudio--claude-opus-9-0-high", "claude-sonnet-4-6", "gemini-4-neon-xhigh"],
+    concurrency: { fast: 1, reasoning: 1, expert: 1 },
+    globalConcurrency: 1,
+  });
+  const unavailableOrchestrator = new TaskOrchestrator(managerStub(), { config: unavailableConfig, runner: unavailableRunner });
+  try {
+    const started = await unavailableOrchestrator.start({
+      repo_root: unavailableRoot,
+      title: "hermes unavailable",
+      tasks: [{ task_id: "t1", kind: "research", title: "Research", objective: "Check files", max_attempts: 3 }],
+    });
+    const finished = await unavailableOrchestrator.wait(String(started.workflow_id), 10) as any;
+    assert.equal(finished.state, "failed");
+    assert.equal(unavailableRunner.models.length, 0);
+    assert.equal(finished.tasks[0].attempts, 1);
+    assert.match(String(finished.tasks[0].last_error || ""), /No policy-approved model is available for client hermes/);
+  } finally {
+    await unavailableOrchestrator.shutdown();
+    await fs.rm(unavailableRoot, { recursive: true, force: true });
+  }
 });

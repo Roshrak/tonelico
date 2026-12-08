@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { ControlConfig } from "./config.js";
 import { discoverModels } from "./modelCatalog.js";
-import { assertAllowedWorkerModel, selectModel, TIER_CANDIDATES, type ModelSelection } from "./modelPolicy.js";
+import { assertAllowedWorkerModel, MODEL_ROUTING_POLICY_VERSION, selectModel, tierCandidatesForClient, type ModelSelection } from "./modelPolicy.js";
 import { redactForStorage, redactSecrets } from "./promptCompiler.js";
 import { AgyRunner, type AgyRunnerLike } from "./runner.js";
 import { CapacityController, CapacityWaitTimeout, sharedCapacityController } from "./capacityController.js";
@@ -12,8 +12,15 @@ import { CapacityController, CapacityWaitTimeout, sharedCapacityController } fro
 const MAX_CAPACITY_WAITS = 20;
 import { matchesScope, normalizeScopePath } from "./git.js";
 import { isExcludedFromSnapshot } from "./workspace.js";
-import type { AgyOutcome, DelegateInput, ResolvedTier, TokenUsage } from "./types.js";
+import type { AgyOutcome, DelegateInput, ModelAttempt, ResolvedTier, TokenUsage } from "./types.js";
 import { ToolInputError, type RunManager } from "./runManager.js";
+
+class NoPolicyModelError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NoPolicyModelError";
+  }
+}
 
 export type WorkflowTaskKind = "implementation" | "analysis" | "research" | "validation" | "testing" | "planning";
 export type WorkflowState = "queued" | "running" | "succeeded" | "failed" | "partial" | "cancelled";
@@ -74,6 +81,8 @@ export interface WorkflowTaskResult {
   unresolved_issues?: string[];
   recommended_next_steps?: string[];
   run_id?: string;
+  selected_model?: string;
+  model_attempts?: ModelAttempt[];
   usage?: TokenUsage;
   retryable?: boolean;
 }
@@ -196,9 +205,10 @@ class DefaultWorkflowExecutor implements WorkflowTaskExecutor {
   private readonly manager: RunManager;
   private readonly capacity: CapacityController;
   private readonly active = new Map<string, string>();
+  private readonly cooldowns = new Map<string, number>();
   private models: Array<{ id: string; tier: ResolvedTier }> | undefined;
 
-  constructor(manager: RunManager, config: ControlConfig, runner = new AgyRunner()) {
+  constructor(manager: RunManager, config: ControlConfig, runner: AgyRunnerLike = new AgyRunner()) {
     this.manager = manager;
     this.config = config;
     this.runner = runner;
@@ -212,6 +222,11 @@ class DefaultWorkflowExecutor implements WorkflowTaskExecutor {
       read_only: { filesystem: "scoped_read_only", commands: false, network: false },
       retries: true,
       structured_results: true,
+      model_policy: {
+        version: MODEL_ROUTING_POLICY_VERSION,
+        client: this.config.client,
+        tiers: tierCandidatesForClient(this.config.client, this.models?.map((model) => model.id) || (this.config.modelIds.length ? this.config.modelIds : undefined)),
+      },
     };
   }
 
@@ -274,8 +289,10 @@ class DefaultWorkflowExecutor implements WorkflowTaskExecutor {
         warnings: metadata.error ? [String(metadata.error)] : [],
         confidence: typeof worker.confidence === "number" ? worker.confidence : undefined,
         run_id: queued.run_id,
+        selected_model: typeof metadata.selected_model === "string" ? metadata.selected_model : undefined,
+        model_attempts: Array.isArray(metadata.model_attempts) ? metadata.model_attempts as ModelAttempt[] : undefined,
         usage: (worker.usage || metadata.usage) as TokenUsage | undefined,
-        retryable: !succeeded && !["blocked", "cancelled"].includes(state),
+        retryable: !succeeded && !["blocked", "cancelled"].includes(state) && !/No policy-approved model is available|AGY model discovery failed/i.test(String(metadata.error || "")),
         recommended_next_steps: succeeded ? ["Review the generated diff and call agy_apply only after approval."] : undefined,
       };
     } finally { context.signal.removeEventListener("abort", abort); this.active.delete(context.task_id); }
@@ -283,9 +300,11 @@ class DefaultWorkflowExecutor implements WorkflowTaskExecutor {
 
   private async selectModel(tier: ResolvedTier, startIndex = 0, fallbackReason?: ModelSelection["fallback_reason"]): Promise<ModelSelection> {
     this.models ||= await discoverModels(this.config.agyCommand, this.config.modelIds);
-    const available = new Set(this.models.filter((model) => model.tier === tier || TIER_CANDIDATES[tier].includes(model.id)).map((model) => model.id));
-    const selected = selectModel(tier, available, startIndex, fallbackReason);
-    if (!selected) throw new Error(`No policy-approved model is available for tier ${tier}`);
+    if (!this.models.length) throw new NoPolicyModelError("AGY model discovery failed; no model will be guessed.");
+    const catalogIds = this.models.map((model) => model.id);
+    const available = new Set(catalogIds.filter((id) => Date.now() >= (this.cooldowns.get(id) || 0)));
+    const selected = selectModel(tier, available, startIndex, fallbackReason, this.config.client, catalogIds);
+    if (!selected) throw new NoPolicyModelError(`No policy-approved model is available for client ${this.config.client} tier ${tier}`);
     assertAllowedWorkerModel(selected.model);
     return selected;
   }
@@ -318,9 +337,12 @@ class DefaultWorkflowExecutor implements WorkflowTaskExecutor {
       let startIndex = 0;
       let fallbackReason: ModelSelection["fallback_reason"] | undefined;
       let outcome: AgyOutcome | undefined;
-      for (let candidateAttempt = 0; candidateAttempt < TIER_CANDIDATES[tier].length; candidateAttempt += 1) {
+      let selectedModel: string | undefined;
+      const modelAttempts: ModelAttempt[] = [];
+      for (let candidateAttempt = 0; ; candidateAttempt += 1) {
         const selection = await this.selectModel(tier, startIndex, fallbackReason);
         const model = selection.model;
+        selectedModel = model;
         const runId = `ro-${context.workflow_id}-${task.task_id}-${randomUUID().slice(0, 8)}`;
         const release = await this.capacity.acquire(tier, task.timeout_seconds || this.config.defaultTimeoutSeconds, () => context.signal.aborted);
         this.active.set(context.task_id, runId);
@@ -333,15 +355,22 @@ class DefaultWorkflowExecutor implements WorkflowTaskExecutor {
           this.active.delete(context.task_id);
           await release();
         }
+        modelAttempts.push({ tier, model, trigger: selection.fallback_reason || "primary", outcome: outcome.state, usage: outcome.usage, error: outcome.errorMessage });
         if (outcome.state === "done" || context.signal.aborted) break;
+        const isTimeout = outcome.state === "timeout" || outcome.failureReason === "timeout";
+        if (outcome.failureReason === "quota_exhausted") this.cooldowns.set(model, Date.now() + 5 * 60 * 1000);
+        else if (isTimeout) this.cooldowns.set(model, Date.now() + 2 * 60 * 1000);
         const detail = `${outcome.errorMessage || ""}\n${outcome.response || ""}`;
-        const canFallback = outcome.failureReason === "quota_exhausted" || /invalid model selection|not recognized as a known model|unknown model/i.test(detail);
-        if (!canFallback || selection.candidate_index + 1 >= TIER_CANDIDATES[tier].length) break;
+        const canFallback = outcome.failureReason === "quota_exhausted" || isTimeout || /invalid model selection|not recognized as a known model|unknown model/i.test(detail);
+        if (!canFallback || selection.candidate_index + 1 >= selection.candidate_chain.length || candidateAttempt + 1 >= selection.candidate_chain.length) break;
         startIndex = selection.candidate_index + 1;
-        fallbackReason = outcome.failureReason === "quota_exhausted" ? "quota_fallback" : "model_selection_fallback";
+        fallbackReason = outcome.failureReason === "quota_exhausted" ? "quota_fallback" : isTimeout ? "timeout_fallback" : "model_selection_fallback";
       }
       if (!outcome) throw new Error("AGY produced no read-only outcome");
-      const result = redactForStorage(this.readOnlyResult(outcome)) as WorkflowTaskResult;
+      const rawResult = this.readOnlyResult(outcome);
+      rawResult.selected_model = selectedModel;
+      rawResult.model_attempts = modelAttempts;
+      const result = redactForStorage(rawResult) as WorkflowTaskResult;
       await fs.writeFile(path.join(artifactPath, "result.json"), JSON.stringify(result, null, 2), { encoding: "utf8", mode: 0o600 });
       return result;
     } finally { await fs.rm(scopeRoot, { recursive: true, force: true }).catch(() => undefined); }
@@ -368,13 +397,13 @@ class DefaultWorkflowExecutor implements WorkflowTaskExecutor {
 
   private readOnlyResult(outcome: AgyOutcome): WorkflowTaskResult {
     const output = outcome.structuredOutput && typeof outcome.structuredOutput === "object" ? outcome.structuredOutput as Record<string, unknown> : undefined;
-    if (!output) return { status: outcome.state === "cancelled" ? "cancelled" : "failed", summary: outcome.errorMessage || "AGY returned no structured result.", errors: outcome.errorMessage ? [outcome.errorMessage] : undefined, usage: outcome.usage, retryable: outcome.state === "timeout" || outcome.state === "failed" };
+    if (!output) return { status: outcome.state === "cancelled" ? "cancelled" : "failed", summary: outcome.errorMessage || "AGY returned no structured result.", errors: outcome.errorMessage ? [outcome.errorMessage] : undefined, usage: outcome.usage, retryable: outcome.failureReason !== "quota_exhausted" && (outcome.state === "timeout" || outcome.state === "failed") };
     const status = String(output.status || "partial");
     return { status: status === "done" ? "succeeded" : status === "blocked" ? "blocked" : "failed", summary: String(output.summary || "AGY returned a result."), detailed_output: compactText(typeof output.detailed_output === "string" ? output.detailed_output : undefined), artifacts: Array.isArray(output.artifacts) ? output.artifacts as Array<Record<string, unknown>> : undefined, evidence: Array.isArray(output.evidence) ? output.evidence as Array<Record<string, unknown>> : undefined, warnings: Array.isArray(output.warnings) ? output.warnings.map(String) : undefined, errors: Array.isArray(output.errors) ? output.errors.map(String) : undefined, unresolved_issues: Array.isArray(output.unresolved_issues) ? output.unresolved_issues.map(String) : undefined, recommended_next_steps: Array.isArray(output.recommended_next_steps) ? output.recommended_next_steps.map(String) : undefined, tests_performed: Array.isArray(output.tests_performed) ? output.tests_performed.map(String) : undefined, commands_performed: Array.isArray(output.commands_performed) ? output.commands_performed.map(String) : undefined, changed_files: Array.isArray(output.changed_files) ? output.changed_files.map(String) : undefined, confidence: typeof output.confidence === "number" ? output.confidence : undefined, usage: outcome.usage, retryable: status === "partial" };
   }
 }
 
-export interface TaskOrchestratorOptions { config?: ControlConfig; executor?: WorkflowTaskExecutor; }
+export interface TaskOrchestratorOptions { config?: ControlConfig; executor?: WorkflowTaskExecutor; runner?: AgyRunnerLike; }
 
 export class TaskOrchestrator {
   private readonly config: ControlConfig;
@@ -389,7 +418,7 @@ export class TaskOrchestrator {
 
   constructor(manager: RunManager, options: TaskOrchestratorOptions = {}) {
     this.config = options.config || manager.getConfig();
-    this.executor = options.executor || new DefaultWorkflowExecutor(manager, this.config);
+    this.executor = options.executor || new DefaultWorkflowExecutor(manager, this.config, options.runner);
     this.ready = this.restore();
   }
 
@@ -535,7 +564,8 @@ export class TaskOrchestrator {
       }
     } catch (error) {
       const message = redactSecrets(error instanceof Error ? error.message : String(error)).text;
-      task.last_error = message; task.result = { status: aborter.signal.aborted ? "cancelled" : "failed", summary: message, errors: [message], retryable: !aborter.signal.aborted };
+      const nonRetryable = aborter.signal.aborted || error instanceof NoPolicyModelError || /No policy-approved model is available|AGY model discovery failed/i.test(message);
+      task.last_error = message; task.result = { status: aborter.signal.aborted ? "cancelled" : "failed", summary: message, errors: [message], retryable: !nonRetryable };
       const waitKey = `${workflow.workflow_id}:${task.task_id}`;
       const capacityWaits = error instanceof CapacityWaitTimeout ? (this.capacityWaits.get(waitKey) || 0) + 1 : 0;
       if (capacityWaits) this.capacityWaits.set(waitKey, capacityWaits); else this.capacityWaits.delete(waitKey);

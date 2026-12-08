@@ -11,7 +11,7 @@
         "clean-stray-sessions" "hypr-active-window-screenshot"
         "hypr-noctalia-notification-owner" "hypr-session-ready"
         "mango-animation" "noctalia-greeter-sync-smart" "obs-fix-recording-paths"
-        "mc_chat_responder.py" "cfuk_hermes_brain.py" "mc_chat_responder_alt" "mc_responder_ctl"
+        "mc_chat_responder.py" "cfuk_hermes_brain.py" "cfuk_retrieval.py" "mc_chat_responder_alt" "mc_responder_ctl"
         "wireless-battery" "claude-telegram-bridge"
       ];
     in

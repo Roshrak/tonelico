@@ -1,0 +1,39 @@
+# Luciole colors, rendered by a Noctalia template.
+#
+# Add to ~/.config/noctalia/config.toml:
+#
+#   [theme.templates.user.luciole]
+#   input_path  = "/usr/share/luciole/templates/colors.toml"   # <prefix>/share/... for local builds
+#   output_path = "$XDG_CONFIG_HOME/luciole/colors.toml"
+#
+# Luciole reloads the rendered file as soon as it is written.
+
+[colors]
+primary = "#4c7899"
+on_primary = "#ffffff"
+primary_container = "#2e3b45"
+on_primary_container = "#7aa8ca"
+secondary = "#2e9ef4"
+on_secondary = "#111111"
+secondary_container = "#254761"
+on_secondary_container = "#63b7ff"
+tertiary = "#5f676a"
+on_tertiary = "#ffffff"
+tertiary_container = "#343637"
+on_tertiary_container = "#979fa2"
+error = "#900000"
+on_error = "#ffffff"
+error_container = "#431717"
+on_error_container = "#e66151"
+surface = "#222222"
+on_surface = "#f0f0f0"
+on_surface_variant = "#888888"
+surface_container_low = "#2a2a2a"
+surface_container = "#333333"
+surface_container_high = "#3d3d3d"
+surface_container_highest = "#474747"
+outline_variant = "#484e50"
+shadow = "#111111"
+scrim = "#000000"
+hover = "#2d2d2d"
+on_hover = "#f0f0f0"

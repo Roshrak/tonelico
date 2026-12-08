@@ -1,14 +1,14 @@
 ---
 name: requesting-code-review
 description: "Pre-commit review: security scan, quality gates, auto-fix."
-version: 2.1.0
-author: Hermes Agent (adapted from obra/superpowers + MorAlekss)
+version: 2.2.0
+author: "Hermes Agent (adapted from obra/superpowers + MorAlekss + Matt Pocock mattpocock/skills code-review)"
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
   hermes:
-    tags: [code-review, security, verification, quality, pre-commit, auto-fix]
-    related_skills: [subagent-driven-development, test-driven-development, github]
+    tags: [code-review, security, verification, quality, pre-commit, auto-fix, two-axis-review, code-smells]
+    related_skills: [subagent-driven-development, test-driven-development, github, codebase-design]
 ---
 
 # Pre-Commit Code Verification
@@ -122,12 +122,33 @@ Quick scan before dispatching the reviewer:
 - [ ] No commented-out code
 - [ ] New code has tests (if test suite exists)
 
-## Step 5 — Independent reviewer subagent
+## Step 5 — Independent reviewer subagents (Security/Quality + Two-Axis Standards & Spec)
 
 **Interactive sessions only.** In a one-shot run (`hermes chat -q`, `--oneshot`, a
 benchmark harness) there is no one to hand the verdict to and a fresh subagent re-pays
 the whole system prompt plus a repo re-read: skip Steps 5 and 7, apply the Step 4
-checklist to the diff yourself, run the tests, and go to Step 8.
+checklist and the Fowler 12-Smell Baseline below to the diff yourself, run the tests,
+and go to Step 8.
+
+When reviewing against a fixed point (`git diff <fixed-point>...HEAD`) or an originating
+spec/ticket (`docs/agents/issue-tracker.md`, `.scratch/`, GitHub issue, or Kanban card),
+evaluate along **two independent axes** (`Standards` + `Spec`) in parallel via `delegate_task`
+(or `mcp__agy_control__agy_workflow_start`), so one axis never masks the other:
+
+- **Standards axis:** Checks `CODING_STANDARDS.md` / `CONTRIBUTING.md` / `AGENTS.md` plus the **Fowler 12-Smell Baseline** (repo rules override smells; smells are always judgment calls, never hard blocks if tooling passes):
+  1. *Mysterious Name* -> rename clearly
+  2. *Duplicated Code* -> extract shared shape
+  3. *Feature Envy* -> move method onto envied data
+  4. *Data Clumps* -> bundle into a domain type
+  5. *Primitive Obsession* -> introduce a small domain type
+  6. *Repeated Switches* -> polymorphism or shared map
+  7. *Shotgun Surgery* -> gather co-changing logic into one deep module
+  8. *Divergent Change* -> split so each module changes for one reason
+  9. *Speculative Generality* -> delete unused hooks/params
+  10. *Message Chains* -> hide `a.b().c()` walk behind one method
+  11. *Middle Man* -> cut pass-through delegation
+  12. *Refused Bequest* -> replace inheritance with composition
+- **Spec axis:** Checks `(a)` missing/partial spec requirements, `(b)` unrequested scope creep, and `(c)` implementations that diverge from the spec, quoting spec lines.
 
 Call `delegate_task` directly — it is NOT available inside execute_code or scripts.
 

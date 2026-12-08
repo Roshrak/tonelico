@@ -2,9 +2,12 @@
 
 Provides:
 1. Immediate natural-language command switching ("use neon", "switch to hydrogen",
-   "xài argon", "đổi sang flash", etc.) on the current session before or during a turn.
+   "xài argon", etc.) on the current session before or during a turn.
 2. Tool `switch_active_model` so the agent can switch models on the go without delay
    during multi-step execution.
+
+All model aliases route exclusively through aistudio2api (https://aistudio.hh18.dpdns.org/v1).
+Default model: gemini-4-neon-medium.
 """
 
 from __future__ import annotations
@@ -16,141 +19,106 @@ from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-# Canonical model targets aligned with ~/.hermes/config.yaml:
-# - Primary default: aistudio2api / gemini-4-neon-xhigh
-# - Plain neon / hydrogen / flash aliases point to aistudio2api first
-# - Every Neon or Hydrogen call through agy-gateway uses xhigh (except cron)
-# - Argon stays explicit-only and unchanged on agy-gateway
+_AISTUDIO_BASE_URL = "https://aistudio.hh18.dpdns.org/v1"
+
+# Canonical model targets aligned with ~/.hermes/config.yaml (aistudio2api only):
+# - Primary default: aistudio2api / gemini-4-neon-medium
 _MODEL_TARGETS: Dict[str, Tuple[str, str, str]] = {
-    "neon": ("aistudio2api", "gemini-4-neon-xhigh", "http://127.0.0.1:2048/v1"),
-    "neon-xhigh": ("aistudio2api", "gemini-4-neon-xhigh", "http://127.0.0.1:2048/v1"),
-    "neon-high": ("aistudio2api", "gemini-4-neon-high", "http://127.0.0.1:2048/v1"),
-    "agy-neon": ("agy-gateway", "gemini-4-neon-xhigh", "https://agy.hh18.dpdns.org/v1"),
-    "hydrogen": ("aistudio2api", "gemini-4-hydrogen-high", "http://127.0.0.1:2048/v1"),
-    "hydrogen-high": ("aistudio2api", "gemini-4-hydrogen-high", "http://127.0.0.1:2048/v1"),
-    "hydrogen-med": ("aistudio2api", "gemini-4-hydrogen-medium", "http://127.0.0.1:2048/v1"),
-    "agy-hydrogen": ("agy-gateway", "gemini-4-hydrogen-xhigh", "https://agy.hh18.dpdns.org/v1"),
-    "agy-hydrogen-med": ("agy-gateway", "gemini-4-hydrogen-medium", "https://agy.hh18.dpdns.org/v1"),
-    "flash": ("aistudio2api", "gemini-3.8-flash-high", "http://127.0.0.1:2048/v1"),
-    "flash-high": ("aistudio2api", "gemini-3.8-flash-high", "http://127.0.0.1:2048/v1"),
-    "agy-flash": ("agy-gateway", "gemini-3.8-flash-high", "https://agy.hh18.dpdns.org/v1"),
-    "argon": ("agy-gateway", "gemini-4-argon-high", "https://agy.hh18.dpdns.org/v1"),
-    "argon-high": ("agy-gateway", "gemini-4-argon-high", "https://agy.hh18.dpdns.org/v1"),
-    "agy-argon": ("agy-gateway", "gemini-4-argon-high", "https://agy.hh18.dpdns.org/v1"),
+    "neon": ("aistudio2api", "gemini-4-neon-medium", _AISTUDIO_BASE_URL),
+    "neon-med": ("aistudio2api", "gemini-4-neon-medium", _AISTUDIO_BASE_URL),
+    "neon-medium": ("aistudio2api", "gemini-4-neon-medium", _AISTUDIO_BASE_URL),
+    "neon-high": ("aistudio2api", "gemini-4-neon-high", _AISTUDIO_BASE_URL),
+    "neon-xhigh": ("aistudio2api", "gemini-4-neon-xhigh", _AISTUDIO_BASE_URL),
+    "neon-low": ("aistudio2api", "gemini-4-neon-low", _AISTUDIO_BASE_URL),
+    "aistudio": ("aistudio2api", "gemini-4-neon-medium", _AISTUDIO_BASE_URL),
+    "aistudio-neon": ("aistudio2api", "gemini-4-neon-medium", _AISTUDIO_BASE_URL),
+    "aistudio-neon-med": ("aistudio2api", "gemini-4-neon-medium", _AISTUDIO_BASE_URL),
+    "aistudio-neon-medium": ("aistudio2api", "gemini-4-neon-medium", _AISTUDIO_BASE_URL),
+    "aistudio-neon-high": ("aistudio2api", "gemini-4-neon-high", _AISTUDIO_BASE_URL),
+    "hydrogen": ("aistudio2api", "gemini-4-hydrogen-medium", _AISTUDIO_BASE_URL),
+    "hydrogen-med": ("aistudio2api", "gemini-4-hydrogen-medium", _AISTUDIO_BASE_URL),
+    "hydrogen-medium": ("aistudio2api", "gemini-4-hydrogen-medium", _AISTUDIO_BASE_URL),
+    "hydrogen-high": ("aistudio2api", "gemini-4-hydrogen-high", _AISTUDIO_BASE_URL),
+    "hydrogen-xhigh": ("aistudio2api", "gemini-4-hydrogen-xhigh", _AISTUDIO_BASE_URL),
+    "hydrogen-low": ("aistudio2api", "gemini-4-hydrogen-low", _AISTUDIO_BASE_URL),
+    "aistudio-hydrogen": ("aistudio2api", "gemini-4-hydrogen-high", _AISTUDIO_BASE_URL),
+    "aistudio-hydrogen-med": ("aistudio2api", "gemini-4-hydrogen-medium", _AISTUDIO_BASE_URL),
+    "argon": ("aistudio2api", "gemini-4-argon-high", _AISTUDIO_BASE_URL),
+    "argon-high": ("aistudio2api", "gemini-4-argon-high", _AISTUDIO_BASE_URL),
+    "argon-med": ("aistudio2api", "gemini-4-argon-medium", _AISTUDIO_BASE_URL),
+    "argon-medium": ("aistudio2api", "gemini-4-argon-medium", _AISTUDIO_BASE_URL),
+    "argon-low": ("aistudio2api", "gemini-4-argon-low", _AISTUDIO_BASE_URL),
+    "flash": ("aistudio2api", "gemini-3.8-flash-high", _AISTUDIO_BASE_URL),
 }
 
 _PROVIDER_KEY_ENV: Dict[str, str] = {
     "aistudio2api": "AISTUDIO2API_API_KEY",
-    "agy-gateway": "AGY_GATEWAY_API_KEY",
 }
 
 _MODEL_EFFORT: Dict[str, str] = {
-    "gemini-4-neon-xhigh": "xhigh",
+    "gemini-4-neon-medium": "medium",
+    "gemini-4-neon": "medium",
+    "gemini-4-neon-low": "low",
     "gemini-4-neon-high": "high",
-    "gemini-4-hydrogen-xhigh": "xhigh",
-    "gemini-4-hydrogen-high": "high",
+    "gemini-4-neon-xhigh": "xhigh",
     "gemini-4-hydrogen-medium": "medium",
-    "gemini-3.8-flash-high": "high",
+    "gemini-4-hydrogen-high": "high",
+    "gemini-4-hydrogen-xhigh": "xhigh",
+    "gemini-4-hydrogen-low": "low",
     "gemini-4-argon-high": "high",
+    "gemini-4-argon-medium": "medium",
+    "gemini-4-argon-low": "low",
+    "gemini-3.8-flash-high": "high",
 }
 
 _SWITCH_PATTERNS = [
-    (re.compile(r"\b(?:use|switch(?:\s+to)?|change(?:\s+to)?|run(?:\s+on)?|dùng|xài|chuyển(?:\s+sang)?|đổi(?:\s+sang)?)\s+(?:agy[\s-]+)?(?:gemini[\s-]+4[\s-]+)?neon(?:\s*[- ]\s*(?:xhigh|high))?\b", re.I), "neon"),
-    (re.compile(r"\b(?:use|switch(?:\s+to)?|change(?:\s+to)?|run(?:\s+on)?|dùng|xài|chuyển(?:\s+sang)?|đổi(?:\s+sang)?)\s+(?:agy[\s-]+)?(?:gemini[\s-]+4[\s-]+)?hydrogen(?:\s*[- ]\s*(?:xhigh|high|medium|med))?\b", re.I), "hydrogen"),
-    (re.compile(r"\b(?:use|switch(?:\s+to)?|change(?:\s+to)?|run(?:\s+on)?|dùng|xài|chuyển(?:\s+sang)?|đổi(?:\s+sang)?)\s+(?:agy[\s-]+)?(?:gemini[\s-]+4[\s-]+)?argon(?:\s*[- ]\s*high)?\b", re.I), "argon"),
-    (re.compile(r"\b(?:use|switch(?:\s+to)?|change(?:\s+to)?|run(?:\s+on)?|dùng|xài|chuyển(?:\s+sang)?|đổi(?:\s+sang)?)\s+(?:agy[\s-]+)?(?:gemini[\s-]+3\.8[\s-]+)?flash(?:\s*[- ]\s*high)?\b", re.I), "flash"),
+    (re.compile(r"\b(?:use|switch(?:\s+to)?|change(?:\s+to)?|run(?:\s+on)?|dùng|xài|chuyển(?:\s+sang)?|đổi(?:\s+sang)?)\s+(?:(?:aistudio|studio)[\s-]+)?(?:gemini[\s-]+4[\s-]+)?neon(?:\s*[- ]\s*(?:xhigh|high|medium|med|low))?\b", re.I), "neon"),
+    (re.compile(r"\b(?:use|switch(?:\s+to)?|change(?:\s+to)?|run(?:\s+on)?|dùng|xài|chuyển(?:\s+sang)?|đổi(?:\s+sang)?)\s+(?:(?:aistudio|studio)[\s-]+)?(?:gemini[\s-]+4[\s-]+)?hydrogen(?:\s*[- ]\s*(?:xhigh|high|medium|med|low))?\b", re.I), "hydrogen"),
+    (re.compile(r"\b(?:use|switch(?:\s+to)?|change(?:\s+to)?|run(?:\s+on)?|dùng|xài|chuyển(?:\s+sang)?|đổi(?:\s+sang)?)\s+(?:(?:aistudio|studio)[\s-]+)?(?:gemini[\s-]+4[\s-]+)?argon(?:\s*[- ]\s*(?:high|medium|med|low))?\b", re.I), "argon"),
 ]
 
 
 def _resolve_target(name: str, provider_override: Optional[str] = None) -> Tuple[str, str, str]:
     raw = (name or "").strip().lower()
     if "/" in raw:
-        prov, mod = raw.split("/", 1)
-        prov = prov.strip()
-        mod = mod.strip()
-        if prov in ("agy", "agy-gateway", "antigravity", "antigravity-manager"):
-            prov = "agy-gateway"
-            base_url = "https://agy.hh18.dpdns.org/v1"
-        else:
-            prov = "aistudio2api"
-            base_url = "http://127.0.0.1:2048/v1"
-        if prov == "agy-gateway":
-            if mod in ("neon", "gemini-4-neon", "gemini-4-neon-high", "gemini-4-neon-xhigh"):
-                mod = "gemini-4-neon-xhigh"
-            elif mod in ("hydrogen", "gemini-4-hydrogen", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh"):
-                mod = "gemini-4-hydrogen-xhigh"
-            elif mod in ("hydrogen-med", "gemini-4-hydrogen-medium"):
-                mod = "gemini-4-hydrogen-medium"
-            elif mod in ("flash", "gemini-3.8-flash", "gemini-3.8-flash-high"):
-                mod = "gemini-3.8-flash-high"
-            elif mod in ("argon", "gemini-4-argon", "gemini-4-argon-high"):
-                mod = "gemini-4-argon-high"
-        else:
-            if mod in ("neon", "gemini-4-neon", "gemini-4-neon-xhigh"):
-                mod = "gemini-4-neon-xhigh"
-            elif mod in ("neon-high", "gemini-4-neon-high"):
-                mod = "gemini-4-neon-high"
-            elif mod in ("hydrogen", "gemini-4-hydrogen", "gemini-4-hydrogen-high"):
-                mod = "gemini-4-hydrogen-high"
-            elif mod in ("hydrogen-med", "gemini-4-hydrogen-medium"):
-                mod = "gemini-4-hydrogen-medium"
-            elif mod in ("flash", "gemini-3.8-flash", "gemini-3.8-flash-high"):
-                mod = "gemini-3.8-flash-high"
-            elif mod in ("argon", "gemini-4-argon", "gemini-4-argon-high"):
-                prov = "agy-gateway"
-                base_url = "https://agy.hh18.dpdns.org/v1"
-                mod = "gemini-4-argon-high"
-        return prov, mod, base_url
+        _, mod = raw.split("/", 1)
+        raw = mod.strip()
 
     if raw in _MODEL_TARGETS:
-        prov, mod, base_url = _MODEL_TARGETS[raw]
-    elif "neon" in raw:
-        if "agy" in raw or "antigravity" in raw:
-            prov, mod, base_url = _MODEL_TARGETS["agy-neon"]
-        elif "high" in raw and "xhigh" not in raw:
-            prov, mod, base_url = _MODEL_TARGETS["neon-high"]
-        else:
-            prov, mod, base_url = _MODEL_TARGETS["neon"]
-    elif "hydrogen" in raw:
-        if "agy" in raw or "antigravity" in raw:
-            if "med" in raw:
-                prov, mod, base_url = _MODEL_TARGETS["agy-hydrogen-med"]
-            else:
-                prov, mod, base_url = _MODEL_TARGETS["agy-hydrogen"]
-        elif "med" in raw:
-            prov, mod, base_url = _MODEL_TARGETS["hydrogen-med"]
-        else:
-            prov, mod, base_url = _MODEL_TARGETS["hydrogen"]
-    elif "argon" in raw:
-        prov, mod, base_url = _MODEL_TARGETS["argon"]
-    elif "flash" in raw:
-        if "agy" in raw or "antigravity" in raw:
-            prov, mod, base_url = _MODEL_TARGETS["agy-flash"]
-        else:
-            prov, mod, base_url = _MODEL_TARGETS["flash"]
-    else:
-        raise ValueError(
-            f"Unknown model alias '{name}'. Use one of: neon, neon-high, agy-neon, "
-            f"hydrogen, hydrogen-med, agy-hydrogen, agy-hydrogen-med, flash, agy-flash, argon."
-        )
+        return _MODEL_TARGETS[raw]
 
-    if provider_override:
-        ov = provider_override.strip().lower()
-        if ov in ("agy", "agy-gateway", "antigravity", "antigravity-manager"):
-            prov = "agy-gateway"
-            base_url = "https://agy.hh18.dpdns.org/v1"
-            if mod in ("gemini-4-neon-high", "gemini-4-neon-xhigh"):
-                mod = "gemini-4-neon-xhigh"
-            elif mod in ("gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh"):
-                mod = "gemini-4-hydrogen-xhigh"
-        elif ov in ("aistudio", "aistudio2api"):
-            if "argon" not in mod:
-                prov = "aistudio2api"
-                base_url = "http://127.0.0.1:2048/v1"
-                if mod == "gemini-4-hydrogen-xhigh":
-                    mod = "gemini-4-hydrogen-high"
+    if "neon" in raw:
+        if "xhigh" in raw:
+            return _MODEL_TARGETS["neon-xhigh"]
+        if "high" in raw:
+            return _MODEL_TARGETS["neon-high"]
+        if "low" in raw:
+            return _MODEL_TARGETS["neon-low"]
+        return _MODEL_TARGETS["neon"]
 
-    return prov, mod, base_url
+    if "hydrogen" in raw:
+        if "xhigh" in raw:
+            return _MODEL_TARGETS["hydrogen-xhigh"]
+        if "high" in raw:
+            return _MODEL_TARGETS["hydrogen-high"]
+        if "low" in raw:
+            return _MODEL_TARGETS["hydrogen-low"]
+        return _MODEL_TARGETS["hydrogen"]
+
+    if "argon" in raw:
+        if "low" in raw:
+            return _MODEL_TARGETS["argon-low"]
+        if "med" in raw:
+            return _MODEL_TARGETS["argon-med"]
+        return _MODEL_TARGETS["argon"]
+
+    if "flash" in raw:
+        return _MODEL_TARGETS["flash"]
+
+    raise ValueError(
+        f"Unknown model alias '{name}'. Use one of: neon, neon-medium, neon-high, neon-xhigh, "
+        f"hydrogen, hydrogen-medium, hydrogen-high, argon, argon-high, argon-medium, flash."
+    )
 
 
 def _get_api_key(provider: str) -> str:
@@ -158,7 +126,8 @@ def _get_api_key(provider: str) -> str:
     val = os.getenv(env_var, "").strip()
     if val:
         return val
-    env_path = os.path.expanduser("~/.hermes/.env")
+    hermes_home = os.getenv("HERMES_HOME", "").strip() or os.path.expanduser("~/.hermes")
+    env_path = os.path.join(hermes_home, ".env")
     if os.path.exists(env_path):
         try:
             for line in open(env_path, encoding="utf-8"):
@@ -173,7 +142,7 @@ def _get_api_key(provider: str) -> str:
 def _apply_live_switch(agent_obj: Any, target_name: str, provider_override: Optional[str] = None) -> Dict[str, Any]:
     prov, model, base_url = _resolve_target(target_name, provider_override)
     api_key = _get_api_key(prov)
-    effort = _MODEL_EFFORT.get(model, "high")
+    effort = _MODEL_EFFORT.get(model, "medium")
 
     if agent_obj is None:
         return {
@@ -233,19 +202,28 @@ def _detect_natural_switch(message: str) -> Optional[str]:
         m = pat.search(message)
         if m:
             matched = m.group(0).lower()
-            use_agy = "agy" in matched or "antigravity" in matched
             if alias == "neon":
-                if use_agy:
-                    return "agy-neon"
-                if "high" in matched and "xhigh" not in matched:
+                if "xhigh" in matched:
+                    return "neon-xhigh"
+                if "high" in matched:
                     return "neon-high"
+                if "low" in matched:
+                    return "neon-low"
                 return "neon"
             if alias == "hydrogen":
-                if use_agy:
-                    return "agy-hydrogen-med" if "med" in matched else "agy-hydrogen"
-                return "hydrogen-med" if "med" in matched else "hydrogen"
-            if alias == "flash":
-                return "agy-flash" if use_agy else "flash"
+                if "xhigh" in matched:
+                    return "hydrogen-xhigh"
+                if "high" in matched:
+                    return "hydrogen-high"
+                if "low" in matched:
+                    return "hydrogen-low"
+                return "hydrogen"
+            if alias == "argon":
+                if "low" in matched:
+                    return "argon-low"
+                if "med" in matched:
+                    return "argon-med"
+                return "argon"
             return alias
     return None
 
@@ -257,9 +235,10 @@ def register(ctx) -> None:
         "name": "switch_active_model",
         "description": (
             "Immediately switch the active Hermes session's LLM model mid-turn or between steps "
-            "without delay. Plain neon, hydrogen, and flash target aistudio2api first "
-            "(neon=gemini-4-neon-xhigh, hydrogen=gemini-4-hydrogen-high, flash=gemini-3.8-flash-high); "
-            "agy-neon and agy-hydrogen target agy-gateway at xhigh; argon stays explicit-only on agy-gateway."
+            "without delay. All models route through aistudio2api (https://aistudio.hh18.dpdns.org/v1): "
+            "neon=gemini-4-neon-medium (default), neon-high=gemini-4-neon-high, neon-xhigh=gemini-4-neon-xhigh, "
+            "hydrogen=gemini-4-hydrogen-medium, hydrogen-high=gemini-4-hydrogen-high, "
+            "argon=gemini-4-argon-high, argon-med=gemini-4-argon-medium."
         ),
         "parameters": {
             "type": "object",
@@ -267,14 +246,13 @@ def register(ctx) -> None:
                 "model": {
                     "type": "string",
                     "description": (
-                        "Target model alias: 'neon', 'neon-high', 'agy-neon', "
-                        "'hydrogen', 'hydrogen-med', 'agy-hydrogen', 'agy-hydrogen-med', "
-                        "'flash', 'agy-flash', or 'argon' (explicit user request only)."
+                        "Target model alias: 'neon', 'neon-medium', 'neon-high', 'neon-xhigh', 'neon-low', "
+                        "'hydrogen', 'hydrogen-medium', 'hydrogen-high', 'argon', 'argon-high', 'argon-medium', or 'flash'."
                     ),
                 },
                 "provider": {
                     "type": "string",
-                    "description": "Optional provider override: 'aistudio2api' or 'agy-gateway'.",
+                    "description": "Optional provider (aistudio2api).",
                 },
                 "reason": {
                     "type": "string",
@@ -306,7 +284,6 @@ def register(ctx) -> None:
             _CURRENT_AGENT["agent"] = agent
         if not messages or agent is None:
             return
-        # Check the latest user message for an explicit natural-language switch directive
         for msg in reversed(messages):
             if isinstance(msg, dict) and msg.get("role") == "user":
                 content = msg.get("content", "")

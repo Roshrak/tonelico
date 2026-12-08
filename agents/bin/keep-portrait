@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# keep-portrait: keep the external monitor at the rotation chosen with `rotate-monitor` (default: portrait).
+# Sway's own config pins HDMI-A-1 to landscape, and noctalia's theme sync runs `swaymsg reload` whenever
+# the wallpaper changes, which undoes any runtime rotation. This waits until sway has been quiet for
+# SETTLE seconds after an output change, then asks `rotate-monitor ensure` to restore the remembered
+# rotation and layout (once). Acting sooner makes it fight noctalia's own delayed reloads.
+# Local workaround; the permanent fix belongs in the kanshi profile / sway config in the NixOS repo.
+#   Stop:   systemctl --user disable --now keep-portrait
+#   Pause:  touch ~/.config/keep-portrait/disabled   (remove the file to resume)
+set -u
+OFF="$HOME/.config/keep-portrait/disabled"
+SETTLE="${KEEP_PORTRAIT_SETTLE:-8}"
+ROTATE="$HOME/.local/bin/rotate-monitor"
+
+find_sock() {
+  if [ -n "${SWAYSOCK:-}" ] && [ -S "$SWAYSOCK" ]; then return 0; fi
+  SWAYSOCK=$(ls -t /run/user/"$(id -u)"/sway-ipc.*.sock 2>/dev/null | head -1)
+  export SWAYSOCK
+  [ -n "$SWAYSOCK" ] && [ -S "$SWAYSOCK" ]
+}
+
+check() {
+  [ -e "$OFF" ] && return 0
+  out=$("$ROTATE" ensure 2>&1) && [ -n "$out" ] && echo "$(date +%T) $out"
+  return 0
+}
+
+while true; do
+  until find_sock; do sleep 3; done
+  check
+  swaymsg -t subscribe -m '["output"]' 2>/dev/null | while read -r _; do
+    while read -r -t "$SETTLE" _; do :; done
+    check
+  done
+  unset SWAYSOCK
+  sleep 2   # the subscription ended (sway restarted?) -> reconnect
+done

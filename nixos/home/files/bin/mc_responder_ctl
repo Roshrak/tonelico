@@ -114,6 +114,8 @@ def main():
         GATE_FILE.write_text(json.dumps(gate, indent=2), encoding="utf-8")
         env = os.environ.copy()
         env["HERMES_MC_AUTHORIZED"] = "1"
+        env.setdefault("CFUK_SHADOW_DB", "/home/aesc/CFUK/archive/cfuk_memory/cfuk_memory.db")
+        env.setdefault("CFUK_RETRIEVAL_DB", "/home/aesc/CFUK/archive/cfuk_memory/cfuk_retrieval.db")
         subprocess.Popen(
             [PYTHON_BIN, BOT_SCRIPT, "--instance", instance, "--user", user, "--persona", persona],
             stdout=subprocess.DEVNULL,

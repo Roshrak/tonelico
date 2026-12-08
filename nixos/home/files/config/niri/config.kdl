@@ -294,6 +294,10 @@ binds {
         spawn "noctalia" "msg" "panel-toggle" "launcher";
     }
 
+    Mod+P repeat=false {
+        spawn "display-mode-menu";
+    }
+
     Mod+S {
         spawn "noctalia" "msg" "panel-toggle" "control-center";
     }

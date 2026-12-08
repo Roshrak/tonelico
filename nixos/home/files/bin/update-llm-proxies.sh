@@ -8,14 +8,6 @@ log() {
   printf '[%s] [update-llm-proxies] %s\n' "$(date -Is)" "$*"
 }
 
-TMP_DIR=""
-cleanup() {
-  if [[ -n "${TMP_DIR:-}" && -d "$TMP_DIR" ]]; then
-    rm -rf -- "$TMP_DIR"
-  fi
-}
-trap cleanup EXIT
-
 update_antigravity_manager() {
   local compose_file="/home/aesc/agm-docker/compose.yml"
   local repo_compose="/home/aesc/tonelico/agents/antigravity-manager/compose.yml"
@@ -49,9 +41,9 @@ update_antigravity_manager() {
 
   if [[ "$current_image" != "$target_image" ]] || [[ "$before_id" != "$after_id" ]]; then
     log "Updating Antigravity Manager container to ${target_image}..."
-    sed -i -E "s|^([[:space:]]*image:[[:space:]]*)lbjlaq/antigravity-manager:[^[:space:]#]+|\1${target_image}|" "$compose_file"
+    sed -i -E "s|image:[[:space:]]*.*|image: ${target_image}|" "$compose_file"
     if [[ -f "$repo_compose" ]]; then
-      sed -i -E "s|^([[:space:]]*image:[[:space:]]*)lbjlaq/antigravity-manager:[^[:space:]#]+|\1${target_image}|" "$repo_compose"
+      sed -i -E "s|image:[[:space:]]*.*|image: ${target_image}|" "$repo_compose"
     fi
     docker rm -f antigravity-manager >/dev/null 2>&1 || true
     docker compose -f "$compose_file" create >/dev/null
@@ -92,8 +84,9 @@ update_aistudio2api() {
   fi
 
   local asset_url="https://github.com/Mag1cFall/AIStudio2API/releases/download/${latest_tag}/aistudio2api-${latest_tag}-linux-amd64.tar.gz"
-  TMP_DIR="$(mktemp -d)"
-  local tmp_dir="$TMP_DIR"
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_dir"' RETURN
 
   log "Downloading ${asset_url}..."
   if curl -fsSL --max-time 120 "$asset_url" -o "${tmp_dir}/aistudio2api.tar.gz"; then
@@ -116,6 +109,6 @@ update_aistudio2api() {
   fi
 }
 
-# Local antigravity-manager is disabled (machine uses centralized https://agy.hh18.dpdns.org gateway).
+# Local antigravity-manager and aistudio2api are disabled (machine uses centralized https://agy.hh18.dpdns.org and https://aistudio.hh18.dpdns.org gateways).
 # update_antigravity_manager
-update_aistudio2api
+# update_aistudio2api

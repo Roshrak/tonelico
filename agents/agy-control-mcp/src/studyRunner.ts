@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { validateTaskObject, validateWorkerResultObject, validateWorkerSemantics, type ValidationResult } from "./studyValidation.js";
-import { assertAllowedWorkerModel } from "./modelPolicy.js";
+import { discoverModels } from "./modelCatalog.js";
+import { assertAllowedWorkerModel, candidateChainForClient, isAistudioModel, normalizeClient } from "./modelPolicy.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -16,6 +17,11 @@ export interface LegacyWorkerRunOptions {
   work_dir: string;
   timeout_seconds?: number;
   max_retries?: number;
+}
+
+export interface AntigravityClerkRunnerOptions {
+  client?: string;
+  modelIds?: string[];
 }
 
 export interface DoctorReport extends Record<string, unknown> {
@@ -68,14 +74,48 @@ function unwrapResult(payload: Record<string, unknown>): Record<string, unknown>
 
 export class AntigravityClerkRunner {
   private readonly executableName = "agy";
-  private readonly defaultWorkerModel = "gemini-3.8-flash-high";
   private readonly maxBundleCharacters = 200_000;
   private readonly runProcess: WorkerProcess;
+  private readonly client?: string;
+  private readonly modelIds?: string[];
+  private readonly usingDefaultProcess: boolean;
 
-  constructor(runProcess: WorkerProcess = async (command, options) => await execFileAsync(command[0], command.slice(1), {
-    cwd: options.cwd, timeout: options.timeout, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, windowsHide: true,
-  }) as unknown as ProcessResult) {
-    this.runProcess = runProcess;
+  constructor(
+    runProcess?: WorkerProcess,
+    options: AntigravityClerkRunnerOptions = {},
+  ) {
+    this.usingDefaultProcess = runProcess === undefined;
+    this.runProcess = runProcess ?? (async (command, procOptions) => await execFileAsync(command[0], command.slice(1), {
+      cwd: procOptions.cwd,
+      timeout: procOptions.timeout,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        AGY_RESPONSE_TIMEOUT: process.env.AGY_RESPONSE_TIMEOUT || process.env.AGY_CONTROL_IDLE_TIMEOUT || "600",
+      },
+    }) as unknown as ProcessResult);
+    this.client = options.client;
+    this.modelIds = options.modelIds;
+  }
+
+  private configuredModelIds(): string[] | undefined {
+    if (this.modelIds?.length) return this.modelIds;
+    const fromEnv = (process.env.AGY_CONTROL_MODELS || "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => /^[a-z0-9][a-z0-9._-]*$/i.test(item));
+    return fromEnv.length ? [...new Set(fromEnv)] : undefined;
+  }
+
+  resolveDefaultWorkerModel(catalogIds?: Iterable<string>): string {
+    const client = normalizeClient(this.client ?? process.env.AGY_CONTROL_CLIENT);
+    const effectiveCatalog = catalogIds ?? this.configuredModelIds();
+    const model = candidateChainForClient(client, "fast", effectiveCatalog).find((candidate) => !isAistudioModel(candidate));
+    if (!model || isAistudioModel(model)) throw new Error(`No policy-approved default model for client ${client}`);
+    assertAllowedWorkerModel(model);
+    return model;
   }
 
   private async findExecutable(): Promise<string | null> {
@@ -121,11 +161,20 @@ export class AntigravityClerkRunner {
     ].join(" ");
   }
 
-  private buildCommand(executable: string, prompt: string, resultSchemaPath: string, workerModel: string | null): string[] {
-    if (workerModel) assertAllowedWorkerModel(workerModel);
+  private buildCommand(
+    executable: string,
+    prompt: string,
+    resultSchemaPath: string,
+    workerModel: string | null,
+    catalogIds?: Iterable<string>,
+  ): string[] {
+    const explicitModel = workerModel?.trim() || null;
+    const selectedModel = explicitModel || this.resolveDefaultWorkerModel(catalogIds);
+    if (isAistudioModel(selectedModel)) throw new Error("aistudio_model_not_allowed");
+    assertAllowedWorkerModel(selectedModel);
     return [
       executable, "-p", prompt, "--mode", "plan", "--sandbox", "--output-format", "json",
-      "--json-schema", path.resolve(resultSchemaPath), "--model", workerModel || this.defaultWorkerModel,
+      "--json-schema", path.resolve(resultSchemaPath), "--model", selectedModel,
     ];
   }
 
@@ -165,7 +214,13 @@ export class AntigravityClerkRunner {
     const prompt = this.buildPrompt(task, bundleText);
     const resultSchemaPath = path.join(resolvedWorkDirectory, "worker-result.schema.json");
     await fs.writeFile(resultSchemaPath, stableJson(RESULT_SCHEMA), "utf8");
-    const command = this.buildCommand(status.path!, prompt, resultSchemaPath, typeof task.worker_model === "string" ? task.worker_model : null);
+    const explicitModel = typeof task.worker_model === "string" && task.worker_model.trim() ? task.worker_model.trim() : null;
+    let catalogIds = this.configuredModelIds();
+    if (!explicitModel && !catalogIds && this.usingDefaultProcess && normalizeClient(this.client ?? process.env.AGY_CONTROL_CLIENT) === "hermes") {
+      const discovered = await discoverModels(status.path!).catch(() => []);
+      if (discovered.length) catalogIds = discovered.map((model) => model.id);
+    }
+    const command = this.buildCommand(status.path!, prompt, resultSchemaPath, explicitModel, catalogIds);
     const expectedPages = Array.isArray(scope.pages) && scope.pages.length === 2 ? [Number(scope.pages[0]), Number(scope.pages[1])] as [number, number] : undefined;
     let lastFailure: unknown;
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {

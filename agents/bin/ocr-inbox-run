@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""
+ocr-inbox-run — One-shot inbox processor for ~/OCR/To scan.
+
+Triggered by systemd user unit ocr-inbox.path -> ocr-inbox.service (Type=oneshot).
+- Uses flock so runs never overlap.
+- Recursively scans ~/OCR/To scan (subfolders processed file by file).
+- Skips hidden files/dirs (.*) and partial/temp files (.part, .crdownload, *~, etc.).
+- Waits until each file's size and mtime are stable (~3s normal, ~8s video).
+- Runs ocr-router (mode from ~/.config/ocr/config.toml) on each file.
+- Cleans up empty non-hidden subfolders after processing and exits (no resident process).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+from typing import Dict, List, Set, Tuple
+
+DEFAULT_CONFIG = Path("~/.config/ocr/config.toml").expanduser()
+DEFAULT_INBOX = Path("~/OCR/To scan").expanduser()
+OCR_ROUTER = Path("/home/aesc/.local/bin/ocr-router")
+
+VIDEO_EXTENSIONS = {
+    ".avi",
+    ".flv",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".ts",
+    ".webm",
+    ".wmv",
+}
+
+PARTIAL_SUFFIXES = (
+    ".part",
+    ".crdownload",
+    ".partial",
+    ".download",
+    ".tmp",
+)
+
+STABLE_SECONDS_DEFAULT = 3.0
+STABLE_SECONDS_VIDEO = 8.0
+POLL_INTERVAL_SECONDS = 1.0
+MAX_WAIT_DEFAULT = 300.0
+MAX_WAIT_VIDEO = 600.0
+
+
+def load_config(config_path: Path = DEFAULT_CONFIG) -> Dict[str, object]:
+    if not config_path.exists():
+        return {}
+    with config_path.open("rb") as f:
+        return tomllib.load(f)
+
+
+def is_skipped_name(name: str) -> bool:
+    if not name or name.startswith(".") or name.endswith("~"):
+        return True
+    lower = name.lower()
+    return any(lower.endswith(suf) for suf in PARTIAL_SUFFIXES)
+
+
+def is_video(path: Path) -> bool:
+    return path.suffix.lower() in VIDEO_EXTENSIONS
+
+
+def acquire_lock() -> object | None:
+    """Acquire non-blocking flock unless already locked by systemd ExecStart."""
+    if os.environ.get("OCR_INBOX_LOCKED") == "1":
+        return None
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    lock_dir = Path(runtime_dir) if Path(runtime_dir).is_dir() else Path("/tmp")
+    lock_path = lock_dir / "ocr-inbox.lock"
+    fp = lock_path.open("w")
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fp.close()
+        print("ocr-inbox-run: another run holds the lock; exiting.", file=sys.stderr)
+        raise SystemExit(0)
+    return fp
+
+
+def discover_files(inbox_root: Path, exclude: Set[Path]) -> List[Path]:
+    """Recursively find eligible regular files under inbox_root, skipping hidden/partial."""
+    found: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(inbox_root):
+        # Prune hidden directories in-place
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        base = Path(dirpath)
+        for fname in sorted(filenames):
+            if is_skipped_name(fname):
+                continue
+            fpath = base / fname
+            if fpath in exclude:
+                continue
+            try:
+                if fpath.is_file() and not fpath.is_symlink():
+                    found.append(fpath)
+            except OSError:
+                continue
+    return found
+
+
+def wait_until_stable(files: List[Path]) -> List[Path]:
+    """Wait until each file's (size, mtime_ns) is unchanged for its required stability window."""
+    if not files:
+        return []
+
+    now = time.monotonic()
+    # state[path] = (last_sig, stable_since, first_seen, req_stable, max_wait)
+    state: Dict[Path, Tuple[Tuple[int, int], float, float, float, float]] = {}
+    for fpath in files:
+        try:
+            st = fpath.stat()
+        except OSError:
+            continue
+        vid = is_video(fpath)
+        req = STABLE_SECONDS_VIDEO if vid else STABLE_SECONDS_DEFAULT
+        mwait = MAX_WAIT_VIDEO if vid else MAX_WAIT_DEFAULT
+        state[fpath] = ((st.st_size, st.st_mtime_ns), now, now, req, mwait)
+
+    ready: List[Path] = []
+    while state:
+        time.sleep(POLL_INTERVAL_SECONDS)
+        now = time.monotonic()
+        done_now: List[Path] = []
+        drop_now: List[Path] = []
+
+        for fpath, (last_sig, stable_since, first_seen, req, mwait) in state.items():
+            try:
+                st = fpath.stat()
+            except OSError:
+                drop_now.append(fpath)
+                continue
+            sig = (st.st_size, st.st_mtime_ns)
+            if sig != last_sig:
+                state[fpath] = (sig, now, first_seen, req, mwait)
+                if now - first_seen >= mwait:
+                    print(
+                        f"ocr-inbox-run: skipping {fpath} (still changing after {int(mwait)}s)",
+                        file=sys.stderr,
+                    )
+                    drop_now.append(fpath)
+            else:
+                if now - stable_since >= req:
+                    done_now.append(fpath)
+
+        for fpath in drop_now:
+            state.pop(fpath, None)
+        for fpath in done_now:
+            state.pop(fpath, None)
+            ready.append(fpath)
+
+    return ready
+
+
+def cleanup_empty_subdirs(inbox_root: Path) -> None:
+    """Remove empty non-hidden subdirectories left behind after moving files out."""
+    for dirpath, dirnames, filenames in os.walk(inbox_root, topdown=False):
+        p = Path(dirpath)
+        if p == inbox_root:
+            continue
+        if any(part.startswith(".") for part in p.relative_to(inbox_root).parts):
+            continue
+        try:
+            if not any(p.iterdir()):
+                p.rmdir()
+        except OSError:
+            pass
+
+
+def process_file(fpath: Path, mode: str, config_path: Path) -> None:
+    if not fpath.exists():
+        return
+    cmd = [
+        str(OCR_ROUTER),
+        "--config",
+        str(config_path),
+        "--mode",
+        mode,
+        str(fpath),
+    ]
+    print(f"ocr-inbox-run: processing {fpath} (mode={mode})", flush=True)
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode != 0:
+        print(
+            f"ocr-inbox-run: ocr-router exited {proc.returncode} for {fpath}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def main() -> int:
+    lock_fp = acquire_lock()
+    try:
+        cfg = load_config(DEFAULT_CONFIG)
+        paths_cfg = cfg.get("paths", {}) if isinstance(cfg.get("paths"), dict) else {}
+        inbox_root = Path(str(paths_cfg.get("inbox_root", DEFAULT_INBOX))).expanduser()
+        output_root = Path(str(paths_cfg.get("output_root", "~/OCR/Scanned"))).expanduser()
+        failed_root = Path(str(paths_cfg.get("failed_root", "~/OCR/Failed"))).expanduser()
+        mode = str(cfg.get("default_mode", "auto"))
+
+        inbox_root.mkdir(parents=True, exist_ok=True)
+        output_root.mkdir(parents=True, exist_ok=True)
+        failed_root.mkdir(parents=True, exist_ok=True)
+
+        attempted: Set[Path] = set()
+        while True:
+            candidates = discover_files(inbox_root, exclude=attempted)
+            if not candidates:
+                break
+            stable_files = wait_until_stable(candidates)
+            if not stable_files:
+                break
+            for fpath in stable_files:
+                attempted.add(fpath)
+                process_file(fpath, mode=mode, config_path=DEFAULT_CONFIG)
+
+        cleanup_empty_subdirs(inbox_root)
+        return 0
+    finally:
+        if lock_fp is not None:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                lock_fp.close()
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

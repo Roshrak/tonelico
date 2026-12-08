@@ -21,6 +21,9 @@
             "default.clock.quantum" = 512;
             "default.clock.min-quantum" = 64;
             "default.clock.max-quantum" = 2048;
+            # Prevent libpipewire-module-x11-bell from connecting to Xwayland (:0)
+            # and crashing pipewire via libX11 _XIOError when Xwayland resets.
+            "module.x11.bell" = false;
           };
           "stream.properties" = {
             "resample.quality" = 10;
@@ -39,6 +42,11 @@
 
         # Bluetooth HD codecs (LDAC HQ, aptX HD, AAC, SBC-XQ) & disable broken BLE MIDI spam.
         wireplumber.extraConfig."10-bluez-hd-audio" = {
+          "wireplumber.profiles" = {
+            main = {
+              "monitor.bluez-midi" = "disabled";
+            };
+          };
           "monitor.bluez.properties" = {
             "bluez5.enable-sbc-xq" = true;
             "bluez5.enable-msbc" = true;

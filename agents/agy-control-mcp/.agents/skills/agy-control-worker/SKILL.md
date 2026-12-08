@@ -26,10 +26,17 @@ For eligible implementation work, call `agy_status`, then `agy_delegate` with `d
 
 ## Automatic model profiles
 
-- `fast` uses `gemini-4-argon-high` as the primary workhorse model, with `gemini-3.8-flash-high` and Claude as fallbacks if Argon cannot run.
-- `reasoning` also uses `gemini-4-argon-high` first for migrations, architecture, algorithms, public contracts, and cross-module root-cause work; `gemini-3.8-flash-high` and Claude are the fallbacks.
-- `expert` uses `gemini-4-argon-high` first (with `claude-opus-4-6-thinking` and `gemini-3.8-flash-high` as fallbacks) for security, concurrency, corruption, nondeterministic bugs, and high-risk minimal fixes. Codex still reviews every result.
-- Automatic routing uses Gemini 4 Argon High (`gemini-4-argon-high`), Gemini 3.8 Flash High (`gemini-3.8-flash-high`), and Claude Opus. Never choose Sonnet, GPT-OSS, or older Gemini models automatically.
+- `fast` follows strict pool-ordered fallback:
+  1. `aistudio--gemini-4-hydrogen-high` (`aistudio2api` `:2048`)
+  2. `aistudio--gemini-4-neon-high` (`aistudio2api` `:2048`)
+  3. `antigravity--gemini-4-hydrogen-high` (`antigravity-manager` `:8045`)
+  4. `antigravity--gemini-4-neon-high` (`antigravity-manager` `:8045`)
+  5. `aistudio--gemini-3.8-flash-high` (`aistudio2api` `:2048`)
+  6. `antigravity--gemini-3.8-flash-high` (`antigravity-manager` `:8045`)
+  7. Claude Opus (`claude-opus-5-5-high`, `claude-opus-4-6-thinking`) fallback if Gemini models cannot run.
+- `reasoning` uses `claude-opus-5-5-high` and `claude-opus-4-6-thinking` first for migrations, architecture, algorithms, public contracts, and cross-module root-cause work, with the same 6-step Gemini fallback cascade (`aistudio--gemini-4-hydrogen-high` → `aistudio--gemini-4-neon-high` → `antigravity--gemini-4-hydrogen-high` → `antigravity--gemini-4-neon-high` → `aistudio--gemini-3.8-flash-high` → `antigravity--gemini-3.8-flash-high`).
+- `expert` uses `claude-opus-5-5-high` and `claude-opus-4-6-thinking` first (with the same 6-step Gemini fallback cascade) for security, concurrency, corruption, nondeterministic bugs, and high-risk minimal fixes. Codex still reviews every result.
+- Automatic routing uses Gemini 4 Hydrogen High (`gemini-4-hydrogen-high`), Gemini 4 Neon High (`gemini-4-neon-high`), Gemini 3.8 Flash High (`gemini-3.8-flash-high`), and Claude Opus. Never choose Sonnet, GPT-OSS, or older Gemini models automatically.
 
 After delegation, call `agy_wait`, `agy_report`, and every UTF-8 page of `agy_diff`; review the entire patch before any follow-up or application. `agy_apply` always requires explicit user approval. Call `agy_cleanup` only after a terminal run is safe to discard.
 

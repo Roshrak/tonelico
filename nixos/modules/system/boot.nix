@@ -17,6 +17,9 @@
       # `systemctl reboot --boot-loader-menu=10`) to get the menu and older generations.
       boot.loader.timeout = 5;
       boot.kernelPackages = pkgs.linuxPackages_latest;
+      # Prevent kernel panic/oops pstore dumps from filling the remaining ~50 KiB
+      # of Insyde H2O UEFI NVRAM (efivarfs sits at 82% due to vendor defaults).
+      boot.kernelParams = [ "efi_pstore.pstore_disable=1" ];
       # Never expose the physical PC-speaker bell. Desktop/media audio continues
       # through PipeWire; these modules are only for legacy console beeps.
       boot.blacklistedKernelModules = [
