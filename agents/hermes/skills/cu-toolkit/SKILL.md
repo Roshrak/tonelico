@@ -104,5 +104,5 @@ For long or flaky tasks, run via `cu runjob start --max-stalls 2 --next-layer-cm
   3. Post that single question to Roshrak and **wait**. Silence = no. Do not retry or work around while waiting.
   4. Roshrak's `yes` approves **that one action only** (never standing permission). After executing, verify state with a fresh observation and report intended action, raw result, and verified outcome separately.
 - **Hard walls — NEVER overridden (even with approval):**
-  - The GitHub / `Roshrak/*` / `~/tonelico` repo restriction on Claude (Tonelico) — `cu-ladder ask-override` refuses these with exit `3`.
+  - The Claude-only GitHub / `Roshrak/*` / `~/tonelico` repo restriction inside Claude (Tonelico) — `cu-ladder ask-override` refuses these with exit `3` (standalone AGY, Hermes, Codex, and OpenCode are not subject to Claude's repo block).
   - Secret scans, pre-commit/pre-push hooks, or canary stops (`--no-verify` or bypassing is forbidden), and never printing secrets, tokens, or `.env` contents.

@@ -16,7 +16,7 @@ metadata:
 
 Standardized commands and pitfalls for registering MCP servers and syncing global skills across **AGY CLI**, **Antigravity Desktop IDE**, **Claude Code CLI**, **OpenAI Codex CLI**, and **Hermes Agent** on both **NixOS (`tonelico-nix`)** and **Windows (SoftFac v2)**.
 
-> **Standing Boundary (`tonelico-nix`):** Never print or commit tokens/API keys from MCP configs (Rule 1). Claude (Tonelico) must never write, commit, push, or run commands inside `~/tonelico` or `Roshrak/*` repos (Rule 3).
+> **Standing Boundary (`tonelico-nix`):** Never print or commit tokens/API keys from MCP configs (Rule 1). Claude (Tonelico — and **ONLY Claude**, not AGY, Hermes, Codex, or OpenCode) must never write, commit, push, or run commands inside `~/tonelico` or `Roshrak/*` repos.
 
 ## 1. AGY CLI (`agy` / `agy.exe`)
 

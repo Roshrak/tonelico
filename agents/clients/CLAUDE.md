@@ -92,11 +92,11 @@ conserve Anthropic Pro quota and keep Claude's context compact:
 - Order: direct URL/CLI -> CLI/D-Bus -> DOM (`cu browser`) -> screenshot+input (`cu desktop`, local OCR) -> ask Roshrak.
   Never say a task is impossible until `cu ladder report` shows every layer tried. Run long jobs with `cu runjob`.
 - Destructive clicks are held by `cu gate` until Roshrak approves. Non-GitHub rule blockers: ask Roshrak for a one-shot
-  OK (`~/computer-use/OVERRIDE.md`). The GitHub/Roshrak repo rule above is never overridden.
+  OK (`~/computer-use/OVERRIDE.md`). The Claude-only GitHub/Roshrak repo rule below is never overridden inside Claude.
 
-## 3. Hardcoded GitHub Repo Protection & Security Rules
-- **NEVER touch your GitHub repositories**:
+## 3. Hardcoded GitHub Repo Protection (Claude-Only) & Security Rules
+- **NEVER touch Roshrak's GitHub repositories (Claude-Only Rule — applies strictly to Claude / Tonelico and any subagents/workers delegated by Claude; standalone AGY, Hermes / Morgan, Codex, and OpenCode are NOT subject to this restriction)**:
   - Do **NOT** edit, write, delete, stage, commit, checkout, reset, stash, push, or run AGY `agy_delegate`/`agy_apply`/implementation tasks on `/home/aesc/tonelico` (`github.com/Roshrak/tonelico.git`) or any local/remote `Roshrak/*` repository.
   - Do **NOT** run `gh` CLI commands, `git push`, `git remote` mutations, or mutating `api.github.com` requests.
-  - Both `permissions.deny` in `~/.claude/settings.json` and the `PreToolUse` hook `~/.claude/hooks/protect-github-repos.py` enforce this rule even under `bypassPermissions`.
+  - Both `permissions.deny` in `~/.claude/settings.json` and the `PreToolUse` hook `~/.claude/hooks/protect-github-repos.py` enforce this rule on Claude even under `bypassPermissions`.
 - Never disclose credentials, API keys, OAuth tokens, or proxy passwords from `~/.hermes/`, `~/.antigravity_tools/`, `~/.claude/`, or `~/aistudio2api/`.

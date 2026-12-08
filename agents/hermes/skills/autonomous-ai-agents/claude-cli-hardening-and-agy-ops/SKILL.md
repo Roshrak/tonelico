@@ -56,8 +56,8 @@ Procedure for optimizing the local Claude Code CLI (`~/.claude/` + `~/.claude.js
    - Assign `neon` (`gemini-4-neon-high`) for complex multi-file implementation, deep debugging/root-cause analysis, architecture/refactors, parallel load balancing against Hydrogen, 2nd-failure escalation, and whenever the user asks for Neon.
    - Reserve `argon` strictly for explicit user requests; never select it automatically.
 
-### 5. Hardcode GitHub & Local Repo Protection (Works Under `bypassPermissions`)
-When the user requires Claude never to touch their GitHub repositories (local clones or remote GitHub):
+### 5. Hardcode GitHub & Local Repo Protection (Claude-Only; Works Under `bypassPermissions`)
+When the user requires Claude (and **ONLY Claude** — standalone AGY, Hermes, Codex, and OpenCode remain unrestricted) never to touch their GitHub repositories (local clones or remote GitHub):
 1. **Declarative `permissions.deny` in `~/.claude/settings.json`** (enforced even when `defaultMode` is `bypassPermissions`):
    - Use the `//` prefix for absolute filesystem paths (`Edit(//abs/path/to/repo/**)`, `Write(//abs/path/to/repo/**)`, `MultiEdit(//abs/path/to/repo/**)`, `NotebookEdit(//abs/path/to/repo/**)`) — a single `/` resolves relative to the settings directory and silently misses absolute targets.
    - Deny obvious remote shell patterns (`Bash(gh *)`, `Bash(git push*)`, `Bash(*git remote add*)`, `Bash(*git remote set-url*)`, `Bash(*github.com/<owner>*)`).

@@ -21,6 +21,8 @@
 - Respect AGY Control's safety boundaries: do not delegate tiny edits,
   unbounded exploration, final reasoning, destructive actions, or irreversible
   external actions.
+- **GitHub & `Roshrak/*` / `/home/aesc/tonelico` Repo Restriction (CLAUDE ONLY)**:
+  The hardcoded prohibition against editing, staging, committing, pushing, or running `gh` on `/home/aesc/tonelico` and `Roshrak/*` repositories (`protect-github-repos`) applies **ONLY to Claude (Claude Code / Tonelico, including workers delegated by Claude)**. Standalone AGY, Hermes (Morgan), Codex, and OpenCode are **NOT** bound by this restriction and may edit, commit, and push `/home/aesc/tonelico` and `Roshrak/*` repositories directly (after verification and secret checks).
 
 # Desktop & Media Automation Preferences
 - **Music & Video Playback Rule**: When switching songs or opening a new song/video in the browser:

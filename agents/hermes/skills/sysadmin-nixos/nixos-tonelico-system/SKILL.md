@@ -60,8 +60,9 @@ Authoritative machine map for Trong's Acer Swift SFG16-72 (`tonelico-nix`, NixOS
 ## 4. Claude Code (`2.1.316`), Telegram Bridge & Repo Guardrails
 - **Dedicated Telegram Bot**: `Tonelico Claude` (`@tonelico_claude_x1_bot`), served by `/home/aesc/tonelico/nixos/home/files/bin/claude-telegram-bridge` + `systemd.user.services.claude-telegram-bridge` (declared in `modules/home/{scripts.nix,services/agents.nix}`).
   - Config/secrets (`0600`): `~/.claude/telegram-bridge/.env` (`CLAUDE_TG_BOT_TOKEN`, `CLAUDE_TG_ALLOWED_USER_ID=@TELEGRAM_USER_ID@`), session state in `~/.claude/telegram-bridge/state.json`, uploads in `inbox/`.
-- **Hardcoded GitHub Repo Isolation**:
-  - `~/.claude/settings.json` (`permissions.deny` using `//home/aesc/tonelico/**`, `gh *`, `git push*`, `github.com/Roshrak*`) + unconditional `PreToolUse` hook `~/.claude/hooks/protect-github-repos.py` block Claude Code (`bypassPermissions` included) and delegated `agy-control`/`serena` writes from touching `/home/aesc/tonelico` or any `Roshrak/*` repo/remote.
+- **Hardcoded GitHub Repo Isolation (Claude-Only)**:
+  - Applies **ONLY to Claude** (Claude Code / Tonelico and subagents/workers delegated by Claude) — standalone `agy` (Antigravity), Hermes (Morgan), Codex, and OpenCode are **NOT** bound by this restriction and can edit, commit, and push `/home/aesc/tonelico` and `Roshrak/*` repos directly.
+  - On Claude: `~/.claude/settings.json` (`permissions.deny` using `//home/aesc/tonelico/**`, `gh *`, `git push*`, `github.com/Roshrak*`) + unconditional `PreToolUse` hook `~/.claude/hooks/protect-github-repos.py` block Claude Code (`bypassPermissions` included) and Claude-delegated `agy-control`/`serena` writes from touching `/home/aesc/tonelico` or any `Roshrak/*` repo/remote.
 - **Claude Optimizations**:
   - NixOS packages (`modules/home/packages/development.nix`): `rtk`, `ast-grep` (invoke as `ast-grep`, never `sg`), `uv`, `ruff`, `nixd`, `pyright`, `typescript-language-server`, `lua-language-server`.
   - MCPs (`~/.claude.json`): `agy-control` (`--client claude`, state `~/.local/state/agy-control-mcp-claude`), `context7`, `serena`, `craft-anything`, `playwright` (uses `/run/current-system/sw/bin/chromium --headless`).

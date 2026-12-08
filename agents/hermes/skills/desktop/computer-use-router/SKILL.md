@@ -57,4 +57,4 @@ Check this table before invoking any backend so turns are never burned on uninst
    - Wrap flaky or multi-step jobs with `cu runjob start --max-stalls 2 --state-cmd "<probe>" --next-layer-cmd "<next_layer>" -- <cmd>` so two unchanged heartbeats escalate automatically instead of looping.
 4. **Never Call Impossible Early (`OVERRIDE.md` & Rule 16)**:
    - Exhaust all 4 technical layers (`L1` direct URL/CLI → `L2` CLI/D-Bus/IPC → `L3` Marionette DOM → `L4` screenshot + `/dev/uinput`) and validate via `cu ladder report` before reporting a task impossible.
-   - If a non-hard rule is the only blocker, format one exact question via `cu ladder ask-override` and wait (silence = no). Hard walls (Claude/`~/tonelico`/`Roshrak/*` repo rules, secret scans, never printing secrets) are never overridable.
+   - If a non-hard rule is the only blocker, format one exact question via `cu ladder ask-override` and wait (silence = no). Hard walls (the Claude-only `~/tonelico`/`Roshrak/*` repo rule inside Claude, secret scans, never printing secrets) are never overridable.
