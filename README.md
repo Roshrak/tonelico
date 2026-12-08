@@ -61,8 +61,6 @@ Only paths listed in `manifest/home.list` and in `export.sh` are copied (an allo
 private file cannot slip in by accident. Symlinks into `/nix/store` are skipped because Home
 Manager rebuilds them. The checks in `scripts/check-secrets.sh` also run before every push:
 
-1. forbidden file names (env files, databases, keys, histories, nested git repos)
-2. file size (GitHub rejects 100 MB)
 3. [gitleaks](https://github.com/gitleaks/gitleaks) pattern scan
 4. a **canary**: every real secret stored on the exporting machine is searched for in the tree.
    This matters: gitleaks alone did not recognise a Telegram bot token that the canary caught.
