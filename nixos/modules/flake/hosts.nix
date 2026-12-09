@@ -37,6 +37,7 @@ let
             # instead of upgrading all NixOS packages.
             nixpkgs.overlays = [
               inputs.zalo-for-linux.overlays.default
+              inputs.spotx-nix.overlays.default
               (_final: _prev: { codex = codexPackage; })
             ];
           }

@@ -120,6 +120,7 @@
         loupe
         swayimg
         amberol
+        spotify-spotx
         papers
         vlc
         pavucontrol
